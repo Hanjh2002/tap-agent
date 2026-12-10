@@ -9,9 +9,19 @@ All notable changes to `tap` are documented here. Format loosely follows [Keep a
 
 ### Changed
 - The reply-language prompt (`TAP_LANGUAGE`) is now asked together with the key/model prompts, i.e. only when `GEMINI_API_KEY` is missing — no longer on every run. Previously it ignored a `TAP_LANGUAGE` set in `.env` (pydantic-settings does not export `.env` into `os.environ`) and the answer then overrode the `.env` value.
+- An empty plan is shown as `(empty plan)` (in `/plan` and in the `update_plan` result) instead of a Vietnamese placeholder; the `ValueError` for empty path roots is in English too.
 
 ### Removed
 - **CLI UI language (`TAP_UI_LANGUAGE`, `--ui-language`, `UI_TEXT`/`ui_text()`).** CLI strings are English only again; the startup "Select UI language" prompt is gone. The agent's reply language is still configurable via `TAP_LANGUAGE`.
+
+### Fixed
+- **Ctrl+C now repairs the transcript even when a tool call id was used before.** `cancel_pending_tool_calls()` used to treat a call as answered if *any* result in the transcript had its id; ids repeated across turns, so an interrupted call could stay unanswered and the next Gemini request failed with `INVALID_ARGUMENT`. It now checks only the last assistant message with tool calls and pairs results with calls by position. *(83a0376)*
+- **Tool call ids are unique.** The Gemini provider keeps the id Gemini sends (`function_call.id`) or generates one with `uuid4`, instead of `call_<part index>_<tool name>`, and sends it back in both `FunctionCall` and `FunctionResponse`. *(bfb8876)*
+- **`/resume` repairs a session cut off mid-turn.** If tap was killed while a tool ran, the session file ended with unanswered tool calls and the first request after `/resume` failed. They are now answered as cancelled on load, written to the resumed file, and the number repaired is printed. *(8c8df04)*
+
+### Internal
+- `assert_no_orphaned_tool_calls` checks results by position and order instead of by id (it shared the bug it was meant to catch), and has its own tests in `tests/test_transcript_oracle.py`. *(83a0376)*
+- Test suite grew from 162 to 199 tests.
 
 ## [0.4.0] 
 

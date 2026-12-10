@@ -1,4 +1,4 @@
-"""Test path safety — resolve_within_project chặn traversal."""
+"""Tests for path safety: resolve_within_project rejects paths outside the project."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def test_absolute_path_within_project_ok(tmp_path: Path) -> None:
 
 
 def test_traversal_upward_denied(tmp_path: Path) -> None:
-    """`../../etc/passwd` phải bị chặn."""
+    """`../../etc/passwd` climbs out of the project and is rejected."""
     with pytest.raises(PathOutsideProject):
         resolve_within_project("../../etc/passwd", tmp_path)
 
@@ -33,6 +33,6 @@ def test_absolute_path_outside_denied(tmp_path: Path) -> None:
 
 
 def test_dot_paths_ok(tmp_path: Path) -> None:
-    """`./file.txt` phải resolve trong project."""
+    """A `./` prefix resolves inside the project."""
     result = resolve_within_project("./x.txt", tmp_path)
     assert result == (tmp_path / "x.txt").resolve()

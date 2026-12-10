@@ -1,6 +1,5 @@
-"""Test for read & bash tools.
-
-Tools ONLY recieve project_root and reject path traversal + dangerous cmd.
+"""Tests for BashTool: output and exit code, timeout, argument validation, the
+dangerous-command blocklist, and running in the project root.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ def test_bash_reports_nonzero_exit_code(tmp_path: Path) -> None:
 
 
 def test_bash_timeout(tmp_path: Path) -> None:
-    # Python có sẵn trên mọi platform, dùng thay sleep
+    # Use Python's time.sleep instead of a shell `sleep`, which cmd.exe does not have.
     cmd = f'{sys.executable} -c "import time; time.sleep(5)"'
     result = BashTool(project_root=tmp_path).execute({"command": cmd, "timeout": 1})
 
@@ -58,15 +57,15 @@ def test_bash_blocks_sudo(tmp_path: Path) -> None:
 
 
 def test_bash_blocks_case_insensitive(tmp_path: Path) -> None:
-    """Blocklist phải case-insensitive."""
+    """The blocklist matches regardless of case."""
     result = BashTool(project_root=tmp_path).execute({"command": "RM -RF /"})
 
     assert result.ok is False
 
 
 def test_bash_runs_in_project_root(tmp_path: Path) -> None:
-    """Command phải chạy với cwd = project_root."""
-    # Dùng Python thay pwd để cross-platform
+    """Commands run with the project root as the working directory."""
+    # Print the cwd from Python: `pwd` does not exist in cmd.exe.
     cmd = f'{sys.executable} -c "import os; print(os.getcwd())"'
     result = BashTool(project_root=tmp_path).execute({"command": cmd})
 

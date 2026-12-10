@@ -1,4 +1,6 @@
-"""Test SessionStore + Session — JSONL persistence."""
+"""Tests for SessionStore and Session: saving a session as JSONL (one message per
+line) and loading, listing and reopening it.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +32,7 @@ def test_session_append_writes_line_per_message(tmp_path: Path) -> None:
 
 
 def test_load_roundtrip_preserves_messages(tmp_path: Path) -> None:
-    """Serialize + deserialize phải preserve nội dung."""
+    """Writing messages and loading them back gives the same content, tool calls included."""
     store = SessionStore(session_dir=tmp_path)
     session = store.new_session()
 
@@ -62,18 +64,19 @@ def test_load_roundtrip_preserves_messages(tmp_path: Path) -> None:
 
 
 def test_load_skips_malformed_lines(tmp_path: Path, capsys) -> None:
-    """Line hỏng (crash giữa write) không được crash load."""
+    """A malformed line (e.g. from a crash in the middle of a write) is skipped;
+    load does not fail and the other lines are kept."""
     store = SessionStore(session_dir=tmp_path)
     session = store.new_session()
 
     session.append(UserMessage(content="ok"))
-    # Ghi thêm 1 line hỏng
+    # Append one invalid line between two valid ones.
     with session.path.open("a") as f:
         f.write('{"broken": json\n')  # invalid JSON
     session.append(UserMessage(content="also ok"))
 
     loaded = store.load(session.id)
-    assert len(loaded) == 2  # bỏ qua line hỏng
+    assert len(loaded) == 2  # the malformed line is skipped
     assert loaded[0].content == "ok"
     assert loaded[1].content == "also ok"
 
@@ -83,7 +86,7 @@ def test_list_sessions_shows_newest_first(tmp_path: Path) -> None:
 
     s1 = store.new_session()
     s1.append(UserMessage(content="first session"))
-    time.sleep(1.1)  # đảm bảo timestamp id khác nhau
+    time.sleep(1.1)  # session ids are timestamps to the second; wait so the two ids differ
     s2 = store.new_session()
     s2.append(UserMessage(content="second session"))
 
@@ -106,7 +109,8 @@ def test_list_sessions_shows_first_user_message(tmp_path: Path) -> None:
 
 
 def test_open_existing_appends_to_same_file(tmp_path: Path) -> None:
-    """/resume phải append vào file cũ, không tạo file mới."""
+    """Reopening a session (what /resume does) appends to the same file instead of
+    creating a new one."""
     store = SessionStore(session_dir=tmp_path)
     session = store.new_session()
     session.append(UserMessage(content="original"))

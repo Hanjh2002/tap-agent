@@ -1,4 +1,4 @@
-"""Test event types — frozen + discriminator field."""
+"""Tests for the event types: each has a `type` tag, and events are immutable."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from tap.events import (
 
 
 def test_events_have_type_discriminator() -> None:
-    """Mỗi event có field `type` để match trong CLI."""
+    """Each event has a `type` field; the CLI matches on it to choose how to render."""
     assert LoadingEvent().type == "loading"
     assert AssistantTextEvent(text="x").type == "assistant_text"
     assert ToolCallStartEvent(tool_name="t", arguments={}).type == "tool_call_start"
@@ -26,7 +26,7 @@ def test_events_have_type_discriminator() -> None:
 
 
 def test_events_are_frozen() -> None:
-    """Events phải immutable — không được sửa sau khi tạo."""
+    """Events are frozen: assigning to a field after creation raises."""
     ev = AssistantTextEvent(text="hi")
     with pytest.raises(ValidationError):
         ev.text = "changed"

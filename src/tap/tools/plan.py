@@ -59,7 +59,7 @@ class PlanState:
     def render(self) -> str:
         """Render the checklist for the user to see in the CLI."""
         if not self.steps:
-            return "(kế hoạch trống)"
+            return "(empty plan)"
         lines = ["📋 Plan:"]
         for i, step in enumerate(self.steps, start=1):
             glyph = _GLYPH.get(step.status, "☐")
