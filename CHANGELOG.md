@@ -19,9 +19,13 @@ All notable changes to `tap` are documented here. Format loosely follows [Keep a
 - **Tool call ids are unique.** The Gemini provider keeps the id Gemini sends (`function_call.id`) or generates one with `uuid4`, instead of `call_<part index>_<tool name>`, and sends it back in both `FunctionCall` and `FunctionResponse`. *(bfb8876)*
 - **`/resume` repairs a session cut off mid-turn.** If tap was killed while a tool ran, the session file ended with unanswered tool calls and the first request after `/resume` failed. They are now answered as cancelled on load, written to the resumed file, and the number repaired is printed. *(8c8df04)*
 
+- **`bash` blocklist matches commands, not substrings.** Patterns are now regexes that match only in command position (start of the line or after `;`, `&`, `&&`, `|`, `||`). Harmless commands that used to be blocked now run (`grep -rn "shutdown" src`, `ruff format src`, `git commit -m "reformat code"`, `chmod -r file`, `echo x > /dev/null`), and destructive ones that slipped through are now blocked (`rm -f -r x`, `rm --recursive x`, `sudo<TAB>ls`, `git clean -fdx`, `git reset --hard`, `find . -delete`, `Remove-Item -Recurse`, the spaced fork bomb `:(){ :|:& };:`). A shell running a string (`bash -c '...'`, `cmd /c "..."`) is unwrapped and checked recursively. *(#4)*
+- README and the `bash` tool description no longer claim that `bash` is confined to the project directory: it only starts there. *(#4)*
+
 ### Internal
 - `assert_no_orphaned_tool_calls` checks results by position and order instead of by id (it shared the bug it was meant to catch), and has its own tests in `tests/test_transcript_oracle.py`. *(83a0376)*
-- Test suite grew from 162 to 199 tests.
+- `_is_dangerous` is tested with a two-way table (`MUST_BLOCK` / `MUST_ALLOW`) that calls the predicate directly, so no dangerous command is ever executed by the tests; known gaps are recorded as strict `xfail` cases. Every blocklist pattern is checked not to match the empty string. *(#4)*
+- Test suite grew from 162 to 199 tests (PR 1), then to 284 (PR 3, part A; 2 of them expected failures).
 
 ## [0.4.0] 
 

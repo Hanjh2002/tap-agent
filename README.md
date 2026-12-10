@@ -4,7 +4,7 @@
 
 tap is a coding agent rebuilt from scratch to understand how these systems actually work under the hood. It's inspired by [tau](https://github.com/huggingface/tau), and deliberately kept small — a clear architecture and a real test suite matter more here than feature count.
 
-**Python 3.12+ · Gemini · 199 tests (no API key required to run them)**
+**Python 3.12+ · Gemini · 284 tests (no API key required to run them)**
 
 ## Features
 
@@ -17,7 +17,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 - **Configurable reply language** — force replies into a specific language (`vi`/`en`/`ja`/`ko`) or leave it on `auto` to mirror whatever language the user writes in.
 - **Persistent memory** — every session is written to JSONL as it happens (crash-safe, append-only) and can be listed, reviewed, or resumed later via slash commands.
 - **Two modes** — an interactive REPL with slash commands, and a pipe-friendly one-shot mode (`tap "prompt"`) for scripting.
-- **Basic safety and network resilience** — filesystem access is confined to the project directory (plus configured skill roots for `read` only), a blocklist rejects obviously destructive shell commands, and transient Gemini API failures are retried with backoff.
+- **Basic safety and network resilience** — `read`/`write`/`edit` are confined to the project directory (plus configured skill roots for `read` only); `bash` starts in the project directory but is not confined to it. A regex blocklist rejects common destructive shell commands (`rm -r`, `sudo`, `format`, `git reset --hard`, …) when they appear in command position — a safety net against mistakes, not a sandbox. Transient Gemini API failures are retried with backoff.
 
 ## Slash commands (REPL mode)
 
@@ -38,7 +38,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 - **The tool hook point is isolated.** `AgentHarness` drives the Agent generator and calls a single `tool_executor` function; adding confirmation prompts, logging, or a sandbox means wrapping that one function, the core stays untouched.
 - **`update_plan` rewrites the whole plan on each call** rather than mutating individual steps, so the agent can re-plan mid-task naturally.
 - **Providers are a Protocol and tool arguments are validated with pydantic**, so a malformed response from the LLM produces a clean error instead of a crash.
-- **Path safety is centralized.** Every filesystem tool resolves paths through one helper that rejects anything outside the allowed roots — `write`/`edit`/`bash` are locked to the project directory; `read` is additionally allowed inside configured skill roots, on the principle of least privilege.
+- **Path safety is centralized.** Every filesystem tool resolves paths through one helper that rejects anything outside the allowed roots — `write`/`edit` are locked to the project directory; `read` is additionally allowed inside configured skill roots, on the principle of least privilege. `bash` is the exception: it only *starts* in the project directory, since a shell command can reach any path.
 - **Interrupting a turn never corrupts the transcript.** If a run is cancelled mid-tool-call (Ctrl+C), or tap is killed and the session is resumed later, every tool call left without a result gets a synthetic "cancelled" result, so the next provider request stays valid.
 
 ## Quick start

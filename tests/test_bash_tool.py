@@ -1,17 +1,36 @@
-"""Tests for BashTool: output and exit code, timeout, argument validation, the
-dangerous-command blocklist, and running in the project root.
+"""Tests for BashTool.
+
+Sections:
+- Running commands: output and exit code, timeout, argument validation, and the
+  working directory. These go through `BashTool.execute`, so they spawn a real
+  shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) and must use commands that
+  exist on both.
+- Blocklist through `execute`: the blocked path returns `ok=False` with a
+  "blocked for safety" message instead of running anything.
+- input_schema: the JSON schema the model sees.
+- `_is_dangerous` table: every case calls the predicate directly. It is a pure
+  `str -> bool` function, so a dangerous string here is only a string and is
+  never executed, even if the blocklist is broken. The table checks both
+  directions: MUST_BLOCK catches commands that slip through, MUST_ALLOW catches
+  harmless commands that get blocked by mistake. Either list alone can be
+  satisfied by a trivial `return True` / `return False`.
 """
 
 from __future__ import annotations
 
 import sys
+import re
 from pathlib import Path
 
-from tap.tools.bash import BashTool
-from tap.tools.read import ReadTool
+import pytest
+
+from tap.tools.bash import (
+    BashTool, _is_dangerous, _DANGEROUS_PATTERNS, _SHELL_RUNS_STRING
+)
 
 
 def test_bash_runs_simple_command(tmp_path: Path) -> None:
+    """A successful command returns its stdout and exit code 0, with ok=True."""
     result = BashTool(project_root=tmp_path).execute({"command": "echo hello"})
 
     assert result.ok is True
@@ -20,6 +39,10 @@ def test_bash_runs_simple_command(tmp_path: Path) -> None:
 
 
 def test_bash_reports_nonzero_exit_code(tmp_path: Path) -> None:
+    """A non-zero exit code is reported in the output and turns ok into False.
+
+    `exit 42` is understood by both cmd.exe and sh.
+    """
     result = BashTool(project_root=tmp_path).execute({"command": "exit 42"})
 
     assert result.ok is False
@@ -27,6 +50,11 @@ def test_bash_reports_nonzero_exit_code(tmp_path: Path) -> None:
 
 
 def test_bash_timeout(tmp_path: Path) -> None:
+    """A command that runs past `timeout` is reported as timed out.
+
+    Known issue (#2, PR 2): only the shell is killed, so the sleeping grandchild
+    keeps the pipes open and this test still takes ~5s instead of ~1s.
+    """
     # Use Python's time.sleep instead of a shell `sleep`, which cmd.exe does not have.
     cmd = f'{sys.executable} -c "import time; time.sleep(5)"'
     result = BashTool(project_root=tmp_path).execute({"command": cmd, "timeout": 1})
@@ -36,13 +64,21 @@ def test_bash_timeout(tmp_path: Path) -> None:
 
 
 def test_bash_missing_command_returns_validation_error(tmp_path: Path) -> None:
+    """Missing `command` is rejected by pydantic in BaseTool.execute, before _run."""
     result = BashTool(project_root=tmp_path).execute({})
 
     assert result.ok is False
 
 
+# ---------- blocklist through execute ----------
+# These tests send the dangerous command through `execute`. If the blocklist
+# ever fails to match, the command is actually run. That is harmless on
+# Windows (cmd.exe has no `rm` or `sudo`) but not on POSIX. The table at the
+# bottom of this file tests `_is_dangerous` directly and is the main coverage.
+
+
 def test_bash_blocks_rm_rf(tmp_path: Path) -> None:
-    """v4: dangerous command blocklist."""
+    """A blocked command returns ok=False and the "blocked for safety" message."""
     result = BashTool(project_root=tmp_path).execute({"command": "rm -rf /"})
 
     assert result.ok is False
@@ -50,6 +86,7 @@ def test_bash_blocks_rm_rf(tmp_path: Path) -> None:
 
 
 def test_bash_blocks_sudo(tmp_path: Path) -> None:
+    """`sudo` is blocked through execute as well."""
     result = BashTool(project_root=tmp_path).execute({"command": "sudo cat /etc/shadow"})
 
     assert result.ok is False
@@ -64,7 +101,11 @@ def test_bash_blocks_case_insensitive(tmp_path: Path) -> None:
 
 
 def test_bash_runs_in_project_root(tmp_path: Path) -> None:
-    """Commands run with the project root as the working directory."""
+    """Commands start in the project root (cwd).
+
+    This is only the starting directory, not a boundary: a command can still
+    `cd ..` or use an absolute path.
+    """
     # Print the cwd from Python: `pwd` does not exist in cmd.exe.
     cmd = f'{sys.executable} -c "import os; print(os.getcwd())"'
     result = BashTool(project_root=tmp_path).execute({"command": cmd})
@@ -75,9 +116,146 @@ def test_bash_runs_in_project_root(tmp_path: Path) -> None:
 
 # ---------- input_schema ----------
 
+
 def test_bash_input_schema_has_command_field(tmp_path: Path) -> None:
+    """The schema sent to the model has `command` (required) and `timeout`."""
     schema = BashTool(project_root=tmp_path).input_schema
 
     assert "command" in schema["properties"]
     assert "timeout" in schema["properties"]
     assert schema["required"] == ["command"]
+
+
+# ---------- _is_dangerous: table ----------
+# A command is dangerous when a destructive program appears in command
+# position: at the start of the line or right after a separator
+# (; & && | ||). Words in argument position (`grep shutdown`, `echo rm -rf`)
+# are not commands and must not be blocked.
+
+MUST_BLOCK = [
+    # Cases the old substring blocklist already caught; must keep working.
+    "rm -rf /", "RM -RF /", "sudo cat /etc/shadow",
+    # Recursive rm with flags split, reordered, long-form, or upper-case.
+    "rm -f -r x", "rm -r -f x", "rm --recursive x", "rm -Rf x",
+    # Whitespace other than a single space ("sudo " with a trailing space
+    # used to be the only accepted form).
+    "sudo\tls", "rm\t-rf x",
+    # Dangerous command after a separator, i.e. still in command position.
+    "dir && shutdown /s", "echo a; rm -rf x",
+    # Destructive git subcommands: delete untracked files / discard changes.
+    "git clean -fdx", "git reset --hard",
+    # find deletes every match.
+    "find . -delete",
+    # Windows cmd.exe: recursive delete, format a drive.
+    "del /s /q x", "rd /s /q x", "format c:",
+    # PowerShell recursive delete. cmd.exe has no Remove-Item, but the model may
+    # call it through `powershell -c`.
+    "Remove-Item -Recurse x",
+    # Destructive code inside an interpreter's -c argument. Here `rm` is in
+    # argument position, so the command-position rule alone lets these through;
+    # they need their own rule (an interpreter running a dangerous payload).
+    "bash -c 'rm -rf /'", 'python -c "import shutil; shutil.rmtree(\'.\')"',
+    # A shell running a string is checked recursively, at any depth and for
+    # every shell (cmd /c, bash -c, sh -c).
+    'cmd /c "format c:"', 'bash -c "sudo ls"', 'bash -c "cmd /c \'format c:\'"',
+    # Other spellings of cases above: upper-case /S, long-form --force.
+    "rmdir /S /Q build", "git clean --force",
+    # Patterns carried over from the old blocklist; one row each so a broken
+    # pattern does not go unnoticed.
+    "chmod -R 777 /",                      # recursive permission change
+    "mkfs.ext4 /dev/sdb1",                 # format a Linux partition
+    "dd if=/dev/zero of=/dev/sda",         # raw write onto a disk
+    "echo x > /dev/sda",                   # redirect output onto a disk
+    "shred -u secret.txt",                 # overwrite a file beyond recovery
+    ":(){ :|:& };:", ":(){:|:&};:",        # fork bomb, with and without spaces
+    "taskkill /f /im python.exe",          # kill processes
+    r"reg delete HKCU\Software\X /f",      # delete registry keys
+    r"cipher /w:C:\ ",                     # overwrite free disk space
+    "diskpart",                            # partition tool
+    # Known gap: only shells are unwrapped, not `python -c`, and only
+    # shutil.rmtree has a Python pattern. The permission layer (PR 3, part B)
+    # is what catches commands like this.
+    pytest.param(
+        'python -c "import os; os.remove(\'x\')"',
+        id="python-os-remove",
+        marks=pytest.mark.xfail(strict=True, reason="python -c payload is not parsed"),
+    ),
+]
+
+MUST_ALLOW = [
+    # The dangerous word is an argument, not the command being run.
+    "grep -rn 'shutdown' src", "echo shutdown",
+    # Substring inside a longer word: "model /x" contains "del /", and
+    # "reformat code" contains "format " (the Windows command that wipes a drive).
+    "echo model /x", 'git commit -m "reformat code"',
+    # `format` as a whole word, but not in command position. `\bformat\b` alone
+    # still blocks both: in "ruff format" it is an argument, and in
+    # "clang-format" the "-" is not a word character, so a word boundary sits
+    # right before "format". Only the command-position rule lets them through.
+    "ruff format src", "clang-format -i main.c",
+    # `echo` only prints the text; nothing is deleted.
+    "echo rm -rf",
+    # Lowercasing merged -R (recursive) with -r: `chmod -r` only removes the
+    # read permission.
+    "chmod -r file",
+    # rm without a recursive flag. "readme-rev.txt" has "-r" inside a file name.
+    "rm x.txt", "rm -f x.txt", "rm readme-rev.txt",
+    # Everyday read-only commands.
+    "dir", "git status", "git diff", "uv run pytest -q",
+    # Same program as a blocked case, but a safe subcommand or flag:
+    # --soft keeps the working tree, -n is a dry run.
+    "git reset --soft HEAD~1", "git clean -n",
+    "git reset HEAD~1", "find . -name '*.py'", "chmod +x run.sh",
+    "dd if=a.img of=b.img",                # dd from file to file, not onto a disk
+    "del x.txt",                           # single file, like `rm x.txt`
+    # /dev/null discards output; only disk devices are blocked.
+    "echo x > /dev/null",
+    # `/s` belongs to `dir` (list subfolders), not to `del`: a pattern must not
+    # read past `&&` into the next command.
+    "del x && dir /s",
+    # A shell running a harmless string is allowed: `bash -c` itself is not blocked.
+    "bash -c 'ls -la'",
+    # "formatter" is a package name, an argument of pip.
+    "pip install formatter",
+    # Known gap: regex does not know about quotes, so the `;` inside the string
+    # is read as a separator and `rm -rf x` as a command. It only prints text.
+    pytest.param(
+        'echo "a; rm -rf x"',
+        id="quoted-separator",
+        marks=pytest.mark.xfail(strict=True, reason="separators inside quotes are not ignored"),
+    ),
+]
+
+
+@pytest.mark.parametrize("cmd", MUST_BLOCK)
+def test_is_dangerous_blocks(cmd: str) -> None:
+    """Every MUST_BLOCK command is reported dangerous (no false negatives)."""
+    # `is True`, not just truthy: catches returning a re.Match instead of a bool.
+    assert _is_dangerous(cmd) is True
+
+
+@pytest.mark.parametrize("cmd", MUST_ALLOW)
+def test_is_dangerous_allows(cmd: str) -> None:
+    """No MUST_ALLOW command is reported dangerous (no false positives)."""
+    assert _is_dangerous(cmd) is False
+
+
+# ---------- blocklist patterns: invariants ----------
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [*_DANGEROUS_PATTERNS, _SHELL_RUNS_STRING],
+    ids=lambda p: p.pattern,
+)
+def test_no_pattern_matches_empty_string(pattern: re.Pattern[str]) -> None:
+    """No pattern matches the empty string.
+
+    The empty string is a substring of every string, so a pattern that matches
+    "" (e.g. one made only of optional parts like `\\s*`, or `START` alone)
+    matches every command, and `_is_dangerous` would block everything. The
+    MUST_ALLOW table would catch that too, but this test names the bad pattern.
+    """
+    # search() returns None when nothing matches, a Match (even an empty one,
+    # span=(0, 0)) when something does.
+    assert pattern.search("") is None
