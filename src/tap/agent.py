@@ -41,6 +41,7 @@ from tap.events import (
 )
 from tap.messages import (
     Message,
+    AssistantMessage,
     ToolResultMessage,
     UserMessage,
 )
@@ -91,32 +92,55 @@ class Agent:
         self._on_message = callback or (lambda _m: None)
 
     def cancel_pending_tool_calls(self) -> None:
-        """Append a cancelled ToolResult for every unmatched tool call in the transcript.
+        """Answer the unanswered tool calls of the last tool-call block with "cancelled".
 
-        This is used when a turn is interrupted (for example by Ctrl+C) after the
-        assistant message with tool_calls has already been appended, but before the
-        corresponding results are available. An orphaned function call (present in
-        the transcript but missing its response) can cause the next provider request
-        to be rejected (for example Gemini: INVALID_ARGUMENT), so the transcript is
-        repaired here.
+        Used when a turn is interrupted (for example by Ctrl+C) after an assistant
+        message with tool_calls was appended but before all its results arrived.
+        An unanswered function call makes the next provider request fail (Gemini:
+        INVALID_ARGUMENT), so the transcript is repaired here.
 
-        Idempotent: if there are no orphaned calls, nothing is added, so it is safe
-        to call this on every exit path of a turn.
+        Only the LAST assistant message with tool_calls is checked: in a normal
+        turn every earlier block is complete before the next model call, so only
+        the last one can be cut off. Results are paired with calls BY POSITION,
+        not by id, because ids are not guaranteed unique: session files written
+        before the provider fix reuse "call_<i>_<name>", and an id check would
+        treat a reused id as answered (bug #1).
+
+        If that block is incomplete but other messages follow it, nothing is done:
+        appending at the end would put the results in the wrong place. Only a
+        session file resumed by an older tap (before /resume repaired it, bug #7)
+        and then continued can contain this.
+
+        Idempotent: if nothing is missing, nothing is added, so it is safe to call
+        this on every exit path of a turn.
         """
-        resolved: set[str] = {
-            m.tool_call_id
-            for m in self._messages
-            if isinstance(m, ToolResultMessage)
-        }
-        # Gather the list first; do not iterate and append to self._messages at the
-        # same time, because that would mutate the data we are traversing.
-        orphans = [
-            call
-            for msg in self._messages
-            for call in getattr(msg, "tool_calls", None) or ()
-            if call.id not in resolved
-        ]
-        for call in orphans:
+        # Find the last assistant message with tool_calls.
+        j = None
+        for i in range(len(self._messages)-1, -1, -1):
+            m = self._messages[i]
+            if isinstance(m, AssistantMessage) and m.tool_calls:
+                j = i
+                k = len(m.tool_calls)
+                break
+
+        if j is None:
+            return
+
+        # Count the results that already follow it (r of k).
+        r = 0
+        while (
+            (j+1+r) < len(self._messages)
+            and r < k
+            and isinstance(self._messages[j+1+r], ToolResultMessage)
+        ):
+            r += 1
+
+        # Incomplete block with other messages after it: leave it.
+        if r < k and self._messages[j+1+r:]:
+            return
+
+        # Answer the missing calls, in order.
+        for call in self._messages[j].tool_calls[r:]:
             cancelled = ToolResultMessage(
                 tool_call_id=call.id,
                 name=call.name,
