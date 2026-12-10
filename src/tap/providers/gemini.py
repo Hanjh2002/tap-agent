@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import random
 import time
+import uuid
 
 from google import genai
 from google.genai import errors, types
@@ -166,6 +167,7 @@ class GeminiProvider:
                         "function_call": types.FunctionCall(
                             name=call.name,
                             args=call.arguments,
+                            id=call.id,
                         )
                     }
                     if call.thought_signature is not None:
@@ -185,6 +187,7 @@ class GeminiProvider:
                         function_response=types.FunctionResponse(
                             name=msg.name,
                             response={"content": msg.content, "ok": msg.ok},
+                            id=msg.tool_call_id,
                         )
                     )],
                 ))
@@ -232,7 +235,7 @@ class GeminiProvider:
         thought_chunks: list[str] = []
         tool_calls: list[ToolCall] = []
 
-        for i, part in enumerate(parts):
+        for part in parts:
             # part.thought=True -> this is a REASONING summary, not the final answer.
             text = getattr(part, "text", None)
             if text:
@@ -245,8 +248,10 @@ class GeminiProvider:
             if fc and fc.name:
                 args = dict(fc.args) if fc.args else {}
                 signature = getattr(part, "thought_signature", None)
+                gemini_id = getattr(fc, "id", None)
+                call_id = gemini_id or uuid.uuid4().hex
                 tool_calls.append(ToolCall(
-                    id=f"call_{i}_{fc.name}",
+                    id=call_id,
                     name=fc.name,
                     arguments=args,
                     thought_signature=signature,
