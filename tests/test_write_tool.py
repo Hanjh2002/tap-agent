@@ -1,6 +1,6 @@
-"""Test WriteTool và EditTool.
-
-v4: tools nhận project_root, chặn path traversal.
+"""Tests for WriteTool: creating and overwriting files, creating parent
+directories, rejecting directories and paths outside the project root, and the
+size report. EditTool is tested in test_edit_tool.py.
 """
 
 from __future__ import annotations

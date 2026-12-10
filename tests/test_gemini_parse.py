@@ -1,4 +1,14 @@
-"""Test GEMINI for the parse response logic."""
+"""Tests for GeminiProvider's translation layer, with fake responses (no API key, no network).
+
+Two directions are covered:
+- parsing (Gemini response -> AssistantMessage), via `_parse_response`:
+  thought_signature extraction, finish_reason handling, and tool call ids;
+- building (tap messages -> Gemini contents), via `_messages_to_contents`:
+  tool call ids are sent back in FunctionCall and FunctionResponse.
+
+Fake responses are SimpleNamespace objects shaped like the SDK types; `_wrap`
+nests a list of parts into the response structure `_parse_response` reads.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +17,12 @@ from types import SimpleNamespace
 import pytest
 from google.genai import errors
 
-from tap.messages import AssistantMessage
+from tap.messages import (
+    AssistantMessage,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 from tap.providers import gemini
 from tap.providers.gemini import GeminiProvider, GeminiProviderError
 
@@ -133,6 +148,7 @@ def test_gemini_finish_reason_is_not_end_turn():
     assert result.stop_reason == "error"
     assert result.text == "[Gemini ran out of tokens and stopped the response.]"
 
+
 def test_gemini_finish_reason_is_government_policy():
     thinking_part = SimpleNamespace(
         text="I need to read the file first...",
@@ -173,3 +189,112 @@ def test_gemini_unknown_finish_reason_falls_back_to_raw_value():
 
     assert result.stop_reason == "error"
     assert result.text == "Gemini finished with finish_reason=NEW_REASON"
+
+
+# ============================================================================
+# TEST: tool call ids are unique across the transcript and make the round trip.
+#
+# Context (bug #1): ids used to be built as f"call_{i}_{name}", where i is the
+# part index inside ONE response. Every response restarts i at 0, so the same
+# id ("call_0_read") appears in many assistant messages of one transcript, and
+# code that treats ids as identities pairs results with the wrong call.
+#
+# Rule under test:
+# - parsing: use the id Gemini sends (fc.id) when it is truthy; otherwise
+#   generate a fresh unique id. "" counts as missing, like None.
+# - building: send the id back in both FunctionCall and FunctionResponse, so
+#   Gemini can pair each response with its call by id, not only by order.
+#
+# Generated ids are random, so the tests check properties (non-empty, distinct,
+# preserved) rather than exact values.
+# ============================================================================
+
+def _fc_part(name: str, call_id: str | None):
+    """A response part holding one function_call, shaped like the real SDK part.
+
+    `call_id` is the id Gemini sends (the input), not the id tap ends up with.
+    """
+    function_call = SimpleNamespace(
+        name=name,
+        args={"path": "CHANGELOG.md"},
+        id=call_id,
+    )
+
+    return SimpleNamespace(
+        text=None,
+        thought=False,
+        function_call=function_call,
+        thought_signature=None,
+    )
+
+
+def test_tool_call_id_is_unique_across_parses():
+    """The same response parsed twice (two turns calling `read` at the same part
+    index) gives two different ids. The old scheme gave "call_0_read" both times."""
+    provider = GeminiProvider(api_key="fake-key", model="gemini-3.5-flash-lite")
+
+    function_call_part = _fc_part(name="read", call_id=None)
+    response = _wrap([function_call_part])
+
+    first_parse = provider._parse_response(response)
+    second_parse = provider._parse_response(response)
+
+    assert first_parse.tool_calls[0].id
+    assert second_parse.tool_calls[0].id
+    assert second_parse.tool_calls[0].id != first_parse.tool_calls[0].id
+
+
+def test_tool_call_id_from_gemini_is_kept():
+    """An id sent by Gemini is used as is; tap generates one only when it is missing."""
+    provider = GeminiProvider(api_key="fake-key", model="gemini-3.5-flash-lite")
+
+    function_call_part = _fc_part(name="read", call_id="gemini-abc-123")
+    response = _wrap([function_call_part])
+
+    result = provider._parse_response(response)
+
+    assert result.tool_calls[0].id == "gemini-abc-123"
+
+
+def test_tool_call_id_empty_string_is_replaced():
+    """An empty id counts as missing: two calls with id "" get distinct, non-empty ids.
+
+    Regression guard: this already passes with the old scheme, because the two
+    parts sit at indexes 0 and 1 ("call_0_read", "call_1_read"). It fails if the
+    fix keeps "" (for example by checking only `is not None`).
+    """
+    provider = GeminiProvider(api_key="fake-key", model="gemini-3.5-flash-lite")
+
+    function_call_part_1 = _fc_part(name="read", call_id="")
+    function_call_part_2 = _fc_part(name="read", call_id="")
+    response = _wrap([function_call_part_1, function_call_part_2])
+
+    result = provider._parse_response(response)
+    ids = [tc.id for tc in result.tool_calls]
+
+    assert ids[0] != ids[1]
+    assert all(ids)
+
+
+def test_tool_call_id_is_sent_in_function_call_and_response():
+    """When the request is built, the call id appears in both FunctionCall and
+    FunctionResponse.
+
+    Each message becomes one Content, in order: [user, model, user]. The assistant
+    has no text, so its function_call is parts[0].
+    """
+    provider = GeminiProvider(api_key="fake-key", model="gemini-3.5-flash-lite")
+
+    messages = [
+        UserMessage(content="read README"),
+        AssistantMessage(
+            tool_calls=(ToolCall(id="x-12", name="read", arguments={"path": "README.md"}),),
+            stop_reason="tool_use",
+        ),
+        ToolResultMessage(tool_call_id="x-12", name="read", content="ok", ok=True),
+    ]
+
+    contents = provider._messages_to_contents(messages)
+
+    assert contents[1].parts[0].function_call.id == "x-12"
+    assert contents[2].parts[0].function_response.id == "x-12"

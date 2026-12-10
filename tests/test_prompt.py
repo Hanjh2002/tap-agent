@@ -83,7 +83,10 @@ def test_language_unknown_code_mirrors() -> None:
     assert "do not default to vietnamese" in prompt
 
 def test_old_hardcoded_vietnamese_default_is_gone() -> None:
-    #  This test is here to ensure that the hardcoded "vi" language code is gone.
+    # The prompt used to hard-code a Vietnamese reply directive. It must not come
+    # back for any language setting. The Vietnamese text below is intentional:
+    # it is the exact old directive, so translating it would make the test pass
+    # vacuously.
     for lang in ("auto", "vi", "en"):
         prompt = build_system_prompt(tools=[], language=lang)
 

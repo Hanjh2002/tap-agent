@@ -1,20 +1,32 @@
-"""Test CLI wiring (Phase 2 phần cli.py).
+"""Tests for cli.py: the logic that can be tested without an interactive terminal.
 
-Chỉ test phần LOGIC tách được, không test vòng REPL tương tác:
-1. build_agent_and_harness: level 'high' -> provider._thinking_budget đúng.
-2. _render_repl_event('thought'): in kèm mã ANSI dim, đủ mọi dòng.
-3. run_one_shot: thought -> stderr, assistant_text -> stdout (chỉ text cuối),
-   agent_error -> exit code 1.
+No API key, network or real model is used: settings, harnesses and providers are
+faked, and session files live in pytest's `tmp_path`.
 
-Ghi chú: vòng REPL (input()/slash command) là I/O tương tác, verify tay
-nhanh hơn — không cố nhồi vào test tự động.
+Sections:
+1. build_agent_and_harness: the thinking level from settings becomes the
+   provider's thinking budget.
+2. _render_repl_event: thoughts are printed dim, one line per line of text;
+   answers are not dimmed.
+3. run_one_shot: only the final answer goes to stdout (so it can be piped);
+   thoughts and tool activity go to stderr; an agent error gives exit code 1.
+4. /config and load_settings: each setting reports where its value comes from,
+   the API key is masked, and no prompt appears when the key is configured.
+5. /resume (_cmd_resume, bug #7): a session file cut off mid-turn is repaired on
+   load, in memory and on disk, and the repair is written to the resumed file.
+
+Not covered: the REPL loop itself (input() and slash-command dispatch). It is
+interactive I/O and is checked by hand.
 """
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from tap import cli
+from tap.agent import Agent
 from tap.events import (
     AgentErrorEvent,
     AgentFinishEvent,
@@ -24,14 +36,24 @@ from tap.events import (
     ToolCallEndEvent,
     ToolCallStartEvent,
 )
+from tap.messages import ToolResultMessage
+from tap.storage import SessionStore
+
+from .test_agent import _StubProvider
+from .test_transcript_oracle import U, A, T
 
 
 # ---------------------------------------------------------------------------
-# 1. build_agent_and_harness wire đúng thinking_budget vào provider
+# 1. build_agent_and_harness passes the thinking budget to the provider
 # ---------------------------------------------------------------------------
 
 def test_build_wires_thinking_budget(monkeypatch, tmp_path):
-    # Giả load_settings để khỏi cần .env; chỉ cần các field build_* dùng tới.
+    """TAP_THINKING="high" gives the provider a budget of 24576 tokens.
+
+    load_settings is replaced so the test does not read the real .env or prompt
+    for a key; the fake has only the fields build_agent_and_harness reads.
+    The session is a stand-in whose append does nothing.
+    """
     fake_settings = SimpleNamespace(
         gemini_api_key="fake-key",
         tap_model="gemini-2.5-flash",
@@ -46,12 +68,13 @@ def test_build_wires_thinking_budget(monkeypatch, tmp_path):
         session=session, project_root=tmp_path
     )
 
-    # provider nằm trong agent._provider (xem agent.py)
+    # The agent keeps its provider in agent._provider (see agent.py).
     assert agent._provider._thinking_budget == 24576
     assert plan_state is not None
 
 
 def test_build_wires_thinking_budget_off(monkeypatch, tmp_path):
+    """TAP_THINKING="off" gives a budget of 0, i.e. thinking is disabled."""
     fake_settings = SimpleNamespace(
         gemini_api_key="fake-key",
         tap_model="gemini-2.5-flash",
@@ -68,25 +91,27 @@ def test_build_wires_thinking_budget_off(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 2. _render_repl_event render thought mờ (dim) + đủ dòng
+# 2. _render_repl_event prints thoughts dim and line by line
 # ---------------------------------------------------------------------------
 
 def test_render_thought_is_dim_and_multiline(capsys):
-    cli._render_repl_event(ThoughtEvent(text="dong 1\ndong 2"))
+    """A multi-line thought is printed in full, wrapped in ANSI dim codes."""
+    cli._render_repl_event(ThoughtEvent(text="line 1\nline 2"))
     out = capsys.readouterr().out
 
-    assert "\033[2m" in out   # mã dim mở
-    assert "\033[0m" in out   # mã reset
-    assert "dong 1" in out
-    assert "dong 2" in out    # cả 2 dòng đều in
+    assert "\033[2m" in out   # dim on
+    assert "\033[0m" in out   # reset
+    assert "line 1" in out
+    assert "line 2" in out    # both lines are printed
 
 
 def test_render_assistant_text_not_dim(capsys):
-    cli._render_repl_event(AssistantTextEvent(text="cau tra loi"))
+    """The model's answer is printed normally, so it stands out from thoughts."""
+    cli._render_repl_event(AssistantTextEvent(text="this is an answer"))
     out = capsys.readouterr().out
 
-    assert "cau tra loi" in out
-    assert "\033[2m" not in out  # câu trả lời KHÔNG bị làm mờ
+    assert "this is an answer" in out
+    assert "\033[2m" not in out  # the answer is NOT dimmed
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +119,8 @@ def test_render_assistant_text_not_dim(capsys):
 # ---------------------------------------------------------------------------
 
 class _FakeHarness:
+    """Harness whose chat() yields a fixed list of events, whatever the prompt."""
+
     def __init__(self, events):
         self._events = events
 
@@ -102,27 +129,29 @@ class _FakeHarness:
 
 
 def test_one_shot_splits_stderr_stdout(capsys):
+    """stdout holds only the final answer; thoughts and tool calls go to stderr."""
     events = [
         LoadingEvent(),
-        ThoughtEvent(text="suy luan noi bo"),
+        ThoughtEvent(text="internal thoughts"),
         ToolCallStartEvent(tool_name="read", arguments={"path": "a.py"}),
         ToolCallEndEvent(tool_name="read", ok=True),
-        AssistantTextEvent(text="ket qua cuoi"),
+        AssistantTextEvent(text="last result"),
         AgentFinishEvent(),
     ]
-    code = cli.run_one_shot(_FakeHarness(events), "lam gi do")
+    code = cli.run_one_shot(_FakeHarness(events), "what is this")
 
     captured = capsys.readouterr()
-    # stdout CHỈ chứa câu trả lời cuối, sạch (để pipe được)
-    assert captured.out.strip() == "ket qua cuoi"
-    # thought + tool activity nằm ở stderr
-    assert "suy luan noi bo" in captured.err
+    # stdout holds ONLY the final answer, so `tap "..." | other_tool` gets clean text.
+    assert captured.out.strip() == "last result"
+    # Thoughts and tool activity go to stderr.
+    assert "internal thoughts" in captured.err
     assert "read" in captured.err
-    # không có lỗi -> exit code 0
+    # No error -> exit code 0.
     assert code == 0
 
 
 def test_one_shot_returns_error_code(capsys):
+    """An AgentErrorEvent gives exit code 1, and its message goes to stderr."""
     events = [
         LoadingEvent(),
         AgentErrorEvent(message="something broke"),
@@ -135,24 +164,31 @@ def test_one_shot_returns_error_code(capsys):
 
 
 def test_one_shot_prints_only_last_text(capsys):
-    # Nhiều assistant_text (intermediate + final) -> chỉ in cái CUỐI ra stdout.
+    """With several assistant texts (text before a tool call, then the final
+    answer), only the LAST one is printed to stdout."""
     events = [
-        AssistantTextEvent(text="dang lam..."),
+        AssistantTextEvent(text="working..."),
         ToolCallStartEvent(tool_name="bash", arguments={"cmd": "ls"}),
         ToolCallEndEvent(tool_name="bash", ok=True),
-        AssistantTextEvent(text="xong roi"),
+        AssistantTextEvent(text="done"),
         AgentFinishEvent(),
     ]
     cli.run_one_shot(_FakeHarness(events), "x")
 
-    assert capsys.readouterr().out.strip() == "xong roi"
-    
+    assert capsys.readouterr().out.strip() == "done"
+
 
 # ---------------------------------------------------------------------------
 # 4. /config: effective value + source, key masked; no prompts when key is set
 # ---------------------------------------------------------------------------
 
 def test_config_sources_follow_precedence(monkeypatch, tmp_path):
+    """Each setting's source follows the precedence
+    entered this session > env var > .env > default.
+
+    Covers one setting per source; TAP_THINKING is set in both .env and the
+    environment, and the env var wins.
+    """
     env_file = tmp_path / ".env"
     env_file.write_text("GEMINI_API_KEY=from-dotenv\nTAP_THINKING=low\n", encoding="utf-8")
     monkeypatch.setattr(cli, "_ENTERED_THIS_SESSION", {"TAP_MODEL"})
@@ -171,6 +207,8 @@ def test_config_sources_follow_precedence(monkeypatch, tmp_path):
 
 
 def test_cmd_config_masks_api_key(monkeypatch, tmp_path, capsys):
+    """/config shows only the last 4 characters of the API key, reports a
+    missing .env as "not found", and no longer lists the removed TAP_UI_LANGUAGE."""
     monkeypatch.chdir(tmp_path)  # no .env here
     monkeypatch.setenv("GEMINI_API_KEY", "super-secret-key-1234")
     settings = cli.Settings()
@@ -185,6 +223,8 @@ def test_cmd_config_masks_api_key(monkeypatch, tmp_path, capsys):
 
 
 def test_load_settings_does_not_prompt_when_key_present(monkeypatch, tmp_path):
+    """With GEMINI_API_KEY set, load_settings asks nothing, not even the reply
+    language: input() is replaced by a function that fails the test if called."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.delenv("TAP_LANGUAGE", raising=False)
@@ -197,3 +237,138 @@ def test_load_settings_does_not_prompt_when_key_present(monkeypatch, tmp_path):
     settings = cli.load_settings()
 
     assert settings.tap_language == "auto"
+
+
+# ---------------------------------------------------------------------------
+# 5. /resume repairs a session file cut off mid-turn (bug #7)
+# ---------------------------------------------------------------------------
+#
+# If tap is killed while a tool runs (terminal closed, machine off), the
+# harness's `finally` never runs, so the session file ends with an assistant
+# message whose tool calls have no results. /resume must repair this right
+# after loading, or the next request is rejected (Gemini: INVALID_ARGUMENT).
+#
+# Setup shared by the tests below:
+# - X is the session being resumed; Y is the session the REPL had open before
+#   /resume, so the agent starts with Y's append as its on_message callback.
+# - X and Y live in different directories: session ids are timestamps to the
+#   second, so two new_session() calls in one store would return the same file
+#   (bug #8) and the test could no longer tell X from Y.
+# - The provider is a stub that fails if called: /resume must not call the model.
+#
+# Invariant under test: after /resume, the transcript in memory equals the
+# content of file X, and both have every tool call answered. The repair must
+# run AFTER the agent's on_message is switched to X; run before, it writes the
+# results to Y and leaves X broken.
+
+@pytest.mark.parametrize("messages", [
+    pytest.param([U(), A("c1")], id="single_call_unanswered"),
+    pytest.param([U(), A("c1", "c2"), T("c1")], id="second_of_two_missing"),
+    pytest.param([U(), A("c1"), T("c1"), A(), U(), A("c1")], id="id_reused_across_turns"),
+])
+def test_resume_repairs_orphaned_tool_calls_in_memory_and_on_disk(
+    messages, tmp_path, assert_no_orphaned_tool_calls):
+    """After /resume, every tool call has a result, both in the agent's
+    transcript and in the file reloaded from disk.
+
+    The disk check matters: a repair that reaches memory but not file X is lost
+    on the next /resume. `id_reused_across_turns` is a file written before the
+    provider fix, where the same id appears in two turns (bug #1).
+    """
+    store_X = SessionStore(session_dir=tmp_path)
+    session_X = store_X.new_session()
+    for m in messages:
+        session_X.append(m)
+
+    store_Y = SessionStore(session_dir=tmp_path/"others")
+    session_Y = store_Y.new_session()
+    agent = Agent(
+        provider=_StubProvider(),
+        tools=[],
+        system="",
+        on_message=session_Y.append,
+    )
+
+    cli._cmd_resume(session_X.id, store_X, agent)
+
+    assert_no_orphaned_tool_calls(agent.messages)                # in memory
+    assert_no_orphaned_tool_calls(store_X.load(session_X.id))    # on disk
+
+
+def test_resume_writes_repair_to_resumed_file_not_previous_session(tmp_path):
+    """The repair is appended to file X only: exactly the missing result, nothing
+    in Y, and the earlier lines of X untouched.
+
+    X has c1 answered and c2 unanswered, so the test also checks that only the
+    missing call is answered. The Y check comes first so that a repair run
+    before on_message is switched fails with the clearest message.
+    """
+    store_X = SessionStore(session_dir=tmp_path)
+    session_X = store_X.new_session()
+    X = [U(), A("c1", "c2"), T("c1")]
+    for m in X:
+        session_X.append(m)
+
+    store_Y = SessionStore(session_dir=tmp_path/"others")
+    session_Y = store_Y.new_session()
+    agent = Agent(
+        provider=_StubProvider(),
+        tools=[],
+        system="",
+        on_message=session_Y.append,
+    )
+
+    before = store_X.load(session_X.id)
+
+    cli._cmd_resume(session_X.id, store_X, agent)
+
+    after = store_X.load(session_X.id)
+    added = after[len(before):]  # what /resume appended to X
+
+    assert store_Y.load(session_Y.id) == []          # nothing written to Y
+    assert len(added) == 1                           # only the missing result
+    assert isinstance(added[0], ToolResultMessage)
+    assert added[0].tool_call_id == "c2"
+    assert added[0].ok is False
+    assert added[0].content == "cancelled by user"
+    assert after[:len(before)] == before             # X was appended to, not rewritten
+    assert list(agent.messages) == after             # memory == file X
+    # Messages are pydantic models: == compares field values, not identity.
+
+
+@pytest.mark.parametrize("messages", [
+    pytest.param([U(), A("c1"), T("c1"), A()], id="complete_tool_turn"),
+    pytest.param([U(), A()], id="text_only"),
+    pytest.param([], id="empty"),
+])
+def test_resume_clean_session_writes_nothing(messages, tmp_path):
+    """Resuming a valid session writes nothing: X is unchanged byte for byte and
+    Y stays empty.
+
+    Regression guard: this already passes before the fix. It fails if the
+    repair adds results that are not missing, for example by answering every
+    call of the last block without counting the results already there.
+    Comparing the file text is stronger than counting messages: equal text
+    implies equal count, order and content.
+    """
+    store_X = SessionStore(session_dir=tmp_path)
+    session_X = store_X.new_session()
+    for m in messages:
+        session_X.append(m)
+
+    store_Y = SessionStore(session_dir=tmp_path/"others")
+    session_Y = store_Y.new_session()
+    agent = Agent(
+        provider=_StubProvider(),
+        tools=[],
+        system="",
+        on_message=session_Y.append,
+    )
+
+    before_text = session_X.path.read_text(encoding="utf-8")
+
+    cli._cmd_resume(session_X.id, store_X, agent)
+
+    assert session_X.path.read_text(encoding="utf-8") == before_text
+    assert store_Y.load(session_Y.id) == []
+    assert list(agent.messages) == store_X.load(session_X.id)

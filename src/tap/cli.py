@@ -331,7 +331,12 @@ def _cmd_resume(
     store: SessionStore,
     agent: Agent,
 ) -> Session | None:
-    """Load a past session into the agent, returning a new Session object (appends to the same file)."""
+    """Load a past session into the agent and keep appending to the same file.
+
+    If the file ends mid-turn (tool calls without results), the missing results
+    are added as "cancelled" and written to that file, so the next request is
+    valid. Returns the Session handle for that file, or None if it does not exist.
+    """
     try:
         messages = store.load(session_id)
         new_session_handle = store.open_existing(session_id)
@@ -341,7 +346,19 @@ def _cmd_resume(
 
     agent.load_messages(messages)
     agent.set_on_message(new_session_handle.append)
-    print(f"[Resumed session {session_id} — {len(messages)} messages loaded]\n")
+    # The file may end mid-turn: if tap was killed while a tool ran (terminal
+    # closed, machine off), the harness's `finally` never ran, so some tool calls
+    # have no result and the next request would be rejected (bug #7).
+    # Order matters: repair AFTER set_on_message, so the results are written to
+    # this file. Before it, they would go to the previous session's file and this
+    # one would stay broken (test_resume_writes_repair_to_resumed_file_not_previous_session).
+    agent.cancel_pending_tool_calls()
+    repaired = len(agent.messages) - len(messages)
+
+    print(f"[Resumed session {session_id} — {len(messages)} messages loaded]")
+    if repaired:
+        print(f"[Repaired {repaired} unanswered tool call(s): marked as cancelled]")
+    print()
     return new_session_handle
 
 def _cmd_show(

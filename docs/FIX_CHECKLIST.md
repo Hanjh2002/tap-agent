@@ -8,8 +8,8 @@
 
 | PR | Nhánh | Nội dung | Ước lượng (gồm thời gian học) | Trạng thái |
 |---|---|---|---|---|
-| 0 | `chore/add-claude-md` | Chuẩn bị | 0.5h | ◐ |
-| 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ☐ |
+| 0 | `chore/add-claude-md` | Chuẩn bị | 0.5h | ☑ |
+| 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ◐ |
 | 2 | `fix/bash-process-tree` | #2 | 6–10h | ☐ |
 | 3 | `fix/bash-blocklist` | #4 | 2–3h | ☐ |
 | 4 | `fix/read-edit-edges` | #3, #5, E, F | 4–6h | ☐ |
@@ -37,66 +37,30 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 
 ---
 
-## PR 0 — Chuẩn bị
-
-- [x] Commit các thay đổi đang dở ở `src/tap/cli.py` (dọn import, đổi `str(value)` thành `!s`) và `.env.example`, có thể dồn vào một PR `chore` riêng
-- [ ] Commit `CLAUDE.md` và file này lên nhánh `chore/add-claude-md`, mở PR rồi merge
-- [x] Ghi lại baseline: `uv run pytest -q --durations=5` → 162 pass trong 8.92s; `test_bash_timeout` 5.11s
-- [ ] Về máy cá nhân: clone repo, đặt `user.name`/`user.email` cho repo, chạy `uv sync` rồi `uv run pytest -q`
-
----
-
 ## PR 1 — Tính toàn vẹn của transcript
 
-### #1 — ID tool call trùng giữa các lượt nên lời gọi mồ côi không được vá
+**Bất biến được giữ:** mỗi message assistant có k tool call phải được theo sau **ngay** bởi đúng k kết quả, cùng thứ tự. Nếu thiếu, request kế tiếp bị Gemini từ chối (`INVALID_ARGUMENT`), và vì model không có trí nhớ nên mọi request sau đều gửi lại transcript lỗi, làm session kẹt vĩnh viễn.
 
-- **Bất biến bị vi phạm:** *mỗi tool call trong transcript phải có đúng một kết quả đi kèm.* `cancel_pending_tool_calls` được viết để giữ bất biến này. Nhưng nó dựa vào một giả thiết ngầm: *ID của tool call là duy nhất trong toàn bộ transcript*. Giả thiết đó sai.
-- **Nơi xảy ra:**
-  - [`providers/gemini.py:249`](../src/tap/providers/gemini.py#L249) tạo `id=f"call_{i}_{fc.name}"`. ID này chỉ phụ thuộc vào vị trí trong *một* response và tên tool.
-  - [`agent.py:106-118`](../src/tap/agent.py#L106-L118) gom tập `resolved` từ **toàn bộ** transcript.
-- **Kịch bản (phản ví dụ):**
-  1. Lượt 1: model gọi `read`, nhận ID `call_0_read`. Tool chạy xong, ID này vào tập resolved.
-  2. Lượt 2: model lại gọi `read`, nhận **lại** ID `call_0_read`. Người dùng bấm Ctrl+C trong lúc tool đang chạy.
-  3. `cancel_pending_tool_calls` thấy `call_0_read` đã nằm trong resolved (do lượt 1), nên không vá.
-  4. Lượt 3: request gửi lên chứa một function_call không có function_response, và Gemini có thể trả `INVALID_ARGUMENT`.
-  - **Bằng chứng:** script thử cho thấy sau Ctrl+C ở lượt 2, message cuối của transcript vẫn là `AssistantMessage` mang tool_call chưa có kết quả.
-- **Vì sao test hiện có không bắt được:** các test đều chỉ có **một lượt**, tức chỉ kiểm trường hợp n = 1.
-- **Khái niệm cần học:**
-  - Generator trong Python: `yield`, `.send()`, `.close()`, và khi nào khối `finally` chạy.
-  - `KeyboardInterrupt` là `BaseException`, không phải `Exception`, nên nó đi xuyên qua các khối `except Exception`.
-  - Sự khác nhau giữa **định danh** (identity) và **vị trí** (position) của một đối tượng.
-- **Gợi ý hướng** (nên làm cả hai, mỗi cái chặn lỗi ở một tầng):
-  1. *Tầng Agent:* không cần nhìn toàn bộ transcript. Lời gọi mồ côi chỉ có thể nằm ở **message assistant cuối cùng có tool_calls**, cùng các kết quả đứng sau nó. Thử tự chứng minh vì sao các message assistant cũ hơn luôn đã đủ kết quả.
-  2. *Tầng Provider:* tạo ID duy nhất. `types.FunctionCall` có trường `id`; nếu Gemini không trả về thì tự sinh, gợi ý dùng module `uuid`. `types.FunctionResponse` cũng có `id`, nên truyền vào để ghép kết quả theo ID.
-- **Test cần viết** (viết trước và phải thấy **fail**): hai lượt, cả hai đều dùng ID `call_0_read`; lượt 2 có executor ném `KeyboardInterrupt`. Assert rằng mọi tool call đều có kết quả **theo vị trí**, xem thêm #1b.
-- **Tiêu chí xong:** test mới pass, toàn bộ test cũ vẫn pass.
-- [ ] Viết test tái hiện lỗi và thấy nó fail
-- [ ] Sửa tầng Agent
-- [ ] Sửa tầng Provider: ID duy nhất, truyền `id` vào `FunctionResponse`
-- [ ] Thêm test cho provider: hai lần parse cho ra hai ID khác nhau
-- **Ghi chú đã học được:**
+**Đã sửa:**
 
-### #1b — Fixture kiểm tra cũng mắc cùng lỗi
+| Lỗi | Trước | Sau | Commit |
+|---|---|---|---|
+| #1 tầng Agent | `cancel_pending_tool_calls` gom ID đã trả lời trên **toàn bộ** transcript. ID bị dùng lại thì lời gọi mới bị coi là đã trả lời, nên Ctrl+C để lại lời gọi mồ côi | Chỉ xét block assistant **cuối** có tool_calls và ghép kết quả **theo vị trí**. Block hở ở giữa transcript được giữ nguyên, không vá | `83a0376` |
+| #1b oracle | Fixture `assert_no_orphaned_tool_calls` dùng đúng logic so ID như code, nên không bắt được lỗi | Fixture kiểm theo vị trí và thứ tự, có test riêng cho chính nó (`tests/test_transcript_oracle.py`) | `83a0376` |
+| #1 tầng Provider | ID = `call_{i}_{tên tool}`, lặp lại giữa các response | Dùng `fc.id` Gemini gửi, thiếu thì sinh `uuid4`; gửi lại ID trong `FunctionCall` và `FunctionResponse`. Đã thử với API thật: Gemini trả ID dạng `call_<số>` và chấp nhận khi gửi lại | `bfb8876` |
+| #7 `/resume` | File bị kill giữa lúc tool chạy (`finally` không chạy) được load nguyên trạng, request đầu tiên lỗi | `_cmd_resume` vá ngay **sau** `set_on_message` để kết quả được ghi vào đúng file đang resume; in số lời gọi đã vá. Đã thử tay: đóng terminal khi tool đang chạy → `/resume` → chat tiếp bình thường | `8c8df04` |
 
-- **Vấn đề:** `assert_no_orphaned_tool_calls` trong [`tests/conftest.py:14-21`](../tests/conftest.py#L14-L21) dùng **đúng logic so ID** giống `cancel_pending_tool_calls`. Vì vậy dù có viết đúng kịch bản của #1, fixture này vẫn báo "không có lời gọi mồ côi".
-- **Bài học:** đây là *vấn đề oracle*. Công cụ dùng để kiểm phải độc lập với giả thiết của code được kiểm; nếu cả hai cùng sai một kiểu thì test pass mà không chứng minh được gì.
-- **Gợi ý:** viết lại fixture để kiểm **theo vị trí**. Sau mỗi message assistant có k tool call, phải có đúng k kết quả với ID khớp, đứng trước message assistant hoặc message user kế tiếp.
-- [ ] Viết lại fixture, và kiểm rằng fixture mới **fail** trên code cũ
-- **Ghi chú đã học được:**
+Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/test_cli.py`.
 
-### #7 — `/resume` không vá lời gọi mồ côi
+**Học được (ngắn):**
+- ID trùng tự nó không gây hại; lỗi là do code **giả định** ID duy nhất. Khi định danh không đáng tin thì dựa vào vị trí.
+- Vấn đề oracle: công cụ kiểm phải độc lập với giả thiết của code được kiểm. Test phải **fail đúng assert, vì đúng lỗi** trước khi sửa.
+- `KeyboardInterrupt` ⊂ `BaseException`, đi xuyên `except Exception`. `finally` chạy khi Python tự dọn stack (return, exception, Ctrl+C, `close()`), không chạy khi tiến trình bị hệ điều hành giết.
+- Thứ tự hai dòng có thể quyết định tính đúng: vá trước `set_on_message` thì kết quả rơi vào file session cũ. Chứng minh bằng bất biến "RAM = file đang resume".
 
-- **Bất biến:** giống #1, nhưng lần này transcript đến từ file chứ không từ bộ nhớ.
-- **Nơi xảy ra:** `_cmd_resume`, [`cli.py:329-345`](../src/tap/cli.py#L329-L345).
-- **Kịch bản:** tiến trình bị kill khi tool đang chạy (đóng terminal, tắt máy), nên khối `finally` của harness **không kịp chạy**. File JSONL kết thúc bằng một assistant có tool_calls. Sau khi `/resume`, request đầu tiên sẽ lỗi.
-- **Khái niệm:** khi nào `finally` chạy và khi nào không (bị kill bằng SIGKILL hoặc đóng cửa sổ thì không chạy).
-- **Gợi ý:** gọi hàm vá ngay sau khi load messages. **Phải làm sau #1**, nếu không sẽ dính lỗi trùng ID.
-- [ ] Test: tạo file JSONL dở dang → resume → assert transcript đã được vá
-- [ ] Sửa `_cmd_resume`
-- **Ghi chú đã học được:**
-
-### (Tuỳ chọn) Thêm `tool_call_id` vào `ToolCallStartEvent`
-- [ ] Khoảng 20 phút. Lớp xin phép và việc chạy tool song song sau này sẽ cần trường này.
+**Còn lại (tuỳ chọn):**
+- [ ] Thêm `tool_call_id` vào `ToolCallStartEvent` (khoảng 20 phút). Lớp xin phép và việc chạy tool song song sau này sẽ cần trường này.
+- [ ] Test cho dòng `[Repaired N …]` mà `/resume` in ra (dùng `capsys`).
 
 ---
 
@@ -202,6 +166,7 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 - **Lưu ý:** việc này đổi hành vi đang có test (`test_agent_provider_exception_yields_error_event`, các test trong `test_gemini_parse.py`), nên test cũ phải sửa theo, và sửa có chủ đích.
 - [ ] Test cho từng điểm → sửa
 - **Ghi chú đã học được:**
+  - Retry là chuyện nội bộ của Provider: `generate` chỉ **đọc** `messages`, Agent chỉ **ghi** (append `Assistant`) **sau khi** `generate` trả về. Retry hết lượt → `GeminiProviderError` → Agent bắt ở `except Exception`, `return` trước dòng append → transcript bị bỏ lại `[…, User]`; người dùng gõ tiếp và lại lỗi → `[User, User]`. Đó là gốc của bằng chứng thứ hai ở trên.
 
 ### #10 — Throttle cứng 10 RPM
 - **Nơi xảy ra:** [`providers/gemini.py:52`](../src/tap/providers/gemini.py#L52); `cli.py` không truyền tham số này, và `Settings` không có.
@@ -210,6 +175,8 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 - **Gợi ý:** thêm `TAP_REQUESTS_PER_MINUTE` vào `Settings`, cập nhật `.env.example`, README và `/config` (mặc định theo Q2).
 - [ ] Thêm setting, nối vào provider, kèm test (đã có `test_build_wires_thinking_budget` làm mẫu)
 - **Ghi chú đã học được:**
+  - Số liệu thật (session `20261120-085303`): 4 lần gọi model mất 37s, trong đó ≥24s là throttle; người dùng sốt ruột bấm Ctrl+C ở lần gọi thứ 5.
+  - 2026-11-19 gặp 429 liên tục: 429 nằm trong `_RETRYABLE_CODES` nên retry 5 lần (≈31s backoff) rồi mới báo lỗi — vô ích nếu là quota theo ngày. Quota tính **theo project**, không theo key (key mới trong project cũ vẫn bị). Chưa đọc được nguyên văn thông báo 429 nên chưa xác định là quota phút hay ngày.
 
 ### #11 — Retry không bắt lỗi mạng
 - **Nơi xảy ra:** [`providers/gemini.py:104`](../src/tap/providers/gemini.py#L104) chỉ bắt `errors.APIError` và `TimeoutError`.
@@ -218,6 +185,9 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 - **Gợi ý:** bắt thêm `httpx.TransportError`; khai báo `httpx` trong `pyproject.toml` vì code import trực tiếp.
 - [ ] Test: monkeypatch để client ném `httpx.ConnectError` hai lần rồi thành công; dùng lại cách giả `sleep` trong `test_provider_retry.py`
 - **Ghi chú đã học được:**
+  - Retry lọc **hai tầng**: `except (APIError, TimeoutError)` lọc theo **class**, `exc.code in _RETRYABLE_CODES` lọc theo **giá trị**. "Là `ServerError`" không suy ra "được retry" (phản ví dụ 501); "được retry" không suy ra "lỗi server" (429 là `ClientError`).
+  - Vòng retry với `max_retries = m`: `range(1, m + 2)` có m + 1 vòng, m lần ngủ (lỗi **hàng rào**: n lần gọi → n − 1 khoảng chờ; `range(a, b)` có b − a phần tử). m = 5: 6 vòng, ngủ 2^5 − 1 = 31s.
+  - Mỗi vòng thoát qua 4 cửa: `return` (102), `continue` (116), `raise` (119), exception không bị bắt. Chỉ `continue` sang vòng sau, và vòng cuối (`attempt = m + 1`) bị khoá cửa này → dòng 123 không chạy tới. **Giả thiết ngầm:** vòng `for` chạy ít nhất một lần. Phản ví dụ: m ≤ −1 → `range` rỗng → không gọi API lần nào mà vẫn báo "Max retries exceeded". Hiện không xảy ra vì `cli.py` không truyền `max_retries`; nếu sau này cho cấu hình thì cần lính gác như `ge=1` của `tap_max_iterations` (`config.py`).
 
 ---
 
@@ -248,6 +218,7 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 ### D — Prompt không có thông tin môi trường
 - **Vấn đề:** model không biết OS, shell hay ngày hiện tại. Tool tên là `bash` nhưng trên Windows lại chạy `cmd.exe`.
 - **Gợi ý:** thêm một khối `<environment>` gồm OS (`platform.system()`), shell thực tế, thư mục làm việc và ngày. Lưu ý `test_prompt.py` có thể đang so khớp chuỗi.
+- **Bằng chứng thật:** session `20261120-085303`, model gọi `ls -la` → lỗi trên `cmd.exe` → tốn thêm 1 vòng gọi model mới chuyển sang `dir`. Session `20261119-135737`, model đoán `read("readme")` → không tìm thấy (không biết trong thư mục có file gì).
 - [ ] Test → sửa
 
 ### H — Việc vặt
@@ -281,3 +252,6 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 |---|---|---|---|
 | 2026-11-17 | công ty | Lập kế hoạch; xác nhận lại lỗi #1–#11 bằng chạy thử; phát hiện #1b | — |
 | 2026-11-17 | công ty | PR 0: baseline, tách 2 commit (code / tài liệu), đặt danh tính git local, cấu hình push bằng token cá nhân | Author (`user.name`/`email`) khác danh tính đăng nhập (credential); repo public chỉ cho đọc, ghi cần quyền collaborator; CRLF/LF với `autocrlf` |
+| 2026-11-18→20 | công ty | Học nền cho PR 1 qua câu hỏi kiểm tra: transcript, sinh ID, lần theo Ctrl+C, cây exception, Harness/Agent; phân tích session thật; gặp 429 ngày 19 | Tóm tắt ở mục PR 1; ghi chú #10, D |
+| 2026-11-23 | công ty | Bài 0 (câu 503): lần theo vòng retry của `generate`, vai trò người phiên dịch, model không có trí nhớ, `max_iterations` và `max_retries` | Lỗi hàng rào (dính 2 lần); ca tập rỗng làm "never reached" sai; lọc exception theo class và theo giá trị; kết luận đúng nhưng lý do phải chịu được phản ví dụ. Ghi chú ở #9, #11 |
+| 2026-12-09→10 | công ty | PR 1: sửa #1 (Agent + Provider), #1b (oracle), #7 (`/resume`); thử tay với Gemini thật; 3 commit `83a0376`, `bfb8876`, `8c8df04` | Vấn đề oracle; test phải fail đúng lý do; `finally` không chạy khi bị kill; thứ tự vá sau `set_on_message` (chứng minh bằng bất biến RAM = file) |

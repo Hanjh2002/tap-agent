@@ -1,10 +1,15 @@
-"""Tests for AgentHarness: drive the agent generator and execute tools.
+"""Tests for AgentHarness, which drives the Agent generator and runs the tools it requests.
 
-Covers two layers:
-1. Real Agent + fake executor
-2. Fake agent generator + real executor (unit test for Harness)
+Every test uses a real Agent, a scripted provider (the model's replies are fixed in
+advance) and a fake tool executor, so no API key or real tool is needed.
 
-AgentHarness handles Ctrl+C while a tool is running.
+Covered:
+- the executor is called once per tool call, in order;
+- an executor that raises an Exception becomes a failed ToolResult (ok=False);
+- events unrelated to tools are forwarded to the caller;
+- the executor can be wrapped (logging, confirmation) without touching the Agent;
+- Ctrl+C (KeyboardInterrupt) while a tool runs still propagates, and the transcript
+  is repaired so the next turn is valid.
 """
 
 from __future__ import annotations
@@ -12,16 +17,19 @@ from __future__ import annotations
 import pytest
 
 from tap.agent import Agent
-from tap.events import (
-    ToolCallEndEvent,
-    ToolCallStartEvent,
-)
+from tap.events import ToolCallEndEvent, ToolCallStartEvent
 from tap.harness import AgentHarness
 from tap.messages import AssistantMessage, ToolCall
 from tap.tools.base import ToolResult
 
 
 class FakeProvider:
+    """Scripted model: each generate() call returns the next response, in order.
+
+    Running out of responses raises IndexError, which usually means the test
+    scripted fewer model turns than the scenario needs.
+    """
+
     def __init__(self, responses):
         self._responses = list(responses)
 
@@ -30,7 +38,7 @@ class FakeProvider:
 
 
 def test_harness_calls_executor_for_each_tool_call() -> None:
-    """The executor must be called each time the agent yields a ToolCallStartEvent."""
+    """The executor is called once for every ToolCallStartEvent, in call order."""
     executor_calls = []
 
     def executor(name: str, args: dict) -> ToolResult:
@@ -59,7 +67,11 @@ def test_harness_calls_executor_for_each_tool_call() -> None:
 
 
 def test_harness_wraps_executor_exception_as_ok_false() -> None:
-    """If the executor raises, Harness catches it and converts it to ok=False."""
+    """An Exception raised by the executor becomes a ToolResult with ok=False.
+
+    Only Exception subclasses are caught; KeyboardInterrupt is a BaseException and
+    propagates (see the Ctrl+C tests below).
+    """
     def crashing_executor(name, args):
         raise RuntimeError("boom in executor")
 
@@ -87,7 +99,7 @@ def test_harness_wraps_executor_exception_as_ok_false() -> None:
 
 
 def test_harness_forwards_all_events() -> None:
-    """Non-tool-call events must also be forwarded without being swallowed."""
+    """Events unrelated to tool calls are forwarded to the caller too, not dropped."""
     provider = FakeProvider([
         AssistantMessage(text="hi", stop_reason="end_turn"),
     ])
@@ -106,10 +118,10 @@ def test_harness_forwards_all_events() -> None:
 
 
 def test_harness_can_wrap_executor_with_confirmation() -> None:
-    """Demo pattern: wrap the executor to add behavior (confirmation, logging).
+    """The executor can be wrapped to add behavior without changing the Agent.
 
-    This is the key benefit of separating Harness from Agent: we can add
-    confirmation or logging without touching the agent itself.
+    Here the wrapper logs each call; a confirmation prompt would wrap it the same
+    way. This is the main reason Harness and Agent are separate.
     """
     inner_executor = lambda n, a: ToolResult(output="did it", ok=True)
 
@@ -133,8 +145,9 @@ def test_harness_can_wrap_executor_with_confirmation() -> None:
 
     assert call_log == [("foo", {"a": 1})]
 
+
 class _OneToolCallProvider:
-    """Return a single assistant turn requesting exactly one tool call."""
+    """Model that always replies with one `read` tool call (id "c1")."""
     def generate(self, *, system, messages, tools) -> AssistantMessage:
         return AssistantMessage(
             tool_calls=(ToolCall(id="c1", name="read", arguments={"path": "x"}),),
@@ -143,6 +156,8 @@ class _OneToolCallProvider:
 
 
 def test_keyboard_interrupt_mid_tool_leaves_no_orphans(assert_no_orphaned_tool_calls) -> None:
+    """Ctrl+C during the only tool call of a turn: the interrupt propagates and
+    the unanswered call gets a "cancelled" result."""
     agent = Agent(provider=_OneToolCallProvider(), tools=[], system="")
 
     def _interrupting_executor(name: str, arguments: dict) -> ToolResult:
@@ -156,4 +171,52 @@ def test_keyboard_interrupt_mid_tool_leaves_no_orphans(assert_no_orphaned_tool_c
         list(harness.chat("read the file"))
 
     # ...and the transcript remains consistent so the next turn is still valid.
+    assert_no_orphaned_tool_calls(agent.messages)
+
+
+def test_keyboard_interrupt_with_reused_call_id_leaves_no_orphans(assert_no_orphaned_tool_calls) -> None:
+    """Ctrl+C in turn 2 on a call whose id was already answered in turn 1.
+
+    Before the provider fix, ids were built from the part index and tool name, so
+    the same id ("call_0_read") could appear in two assistant messages; session
+    files written then still contain such ids, and /resume loads them.
+
+    Turn 1: read -> result -> final text.  Turn 2: read again (same id) -> Ctrl+C.
+    The turn-2 call must still get a "cancelled" result. A repair step that only
+    checks whether the id was answered anywhere in the transcript finds the
+    turn-1 result and leaves the turn-2 call unanswered (bug #1).
+    """
+    provider = FakeProvider([
+        AssistantMessage(
+            tool_calls=(ToolCall(id="call_0_read", name="read", arguments={"path": "x"}),),
+            stop_reason="tool_use", 
+        ),
+        AssistantMessage(
+            text="done",
+            stop_reason="end_turn",
+        ),
+        AssistantMessage(
+            tool_calls=(ToolCall(id="call_0_read", name="read", arguments={"path": "y"}),),
+            stop_reason="tool_use",
+        ),
+    ])
+
+    agent = Agent(provider=provider, tools=[], system="test")
+
+    executor_calls = []
+    def ok_executor(name: str, args: dict) -> ToolResult:
+        executor_calls.append((name, args))
+        return ToolResult(output=f"result of {name}", ok=True)
+
+    def interrupting_executor(name: str, args: dict) -> ToolResult:
+        raise KeyboardInterrupt
+    
+    harness_ok = AgentHarness(agent=agent, tool_executor=ok_executor)
+    list(harness_ok.chat("read this file"))
+    assert executor_calls == [("read", {"path": "x"})]
+
+    harness_interrupt = AgentHarness(agent=agent, tool_executor=interrupting_executor)
+    with pytest.raises(KeyboardInterrupt):
+        list(harness_interrupt.chat("read this file"))
+
     assert_no_orphaned_tool_calls(agent.messages)

@@ -1,11 +1,13 @@
-"""Test Phase 1 — plan tool + schema cleaner inline $ref.
+"""Tests for the plan tool (update_plan) and the schema cleaner it depends on.
 
-Ba nhóm:
-1. PlanTool.execute: args hợp lệ ghi vào state + trả checklist; args sai ->
-   ToolResult(ok=False) không raise; gọi lại rewrite cả list (re-plan).
-2. PlanState.render: rỗng, và glyph đúng theo status.
-3. _clean_schema_for_gemini: schema của plan tool (nested model) sau khi clean
-   KHÔNG còn $ref/$defs — đây là bug đã vá ở Phase 1, test này khoá nó lại.
+Three groups:
+1. PlanTool.execute: valid arguments replace the plan and return the rendered
+   checklist; invalid arguments return ToolResult(ok=False) instead of raising;
+   each call replaces the whole list (re-planning).
+2. PlanState.render: the empty plan, and one glyph per status.
+3. _clean_schema_for_gemini: the plan tool's schema nests a model (PlanStep), so
+   pydantic emits $ref/$defs, which Gemini rejects. After cleaning, none may be
+   left. This locks in a bug fixed in Phase 1.
 """
 
 from __future__ import annotations
@@ -26,25 +28,25 @@ def test_execute_valid_writes_state_and_returns_checklist():
 
     result = tool.execute({
         "steps": [
-            {"content": "Đọc cấu trúc project", "status": "done"},
-            {"content": "Viết plan tool", "status": "in_progress"},
-            {"content": "Wire vào CLI", "status": "pending"},
+            {"content": "Read the project layout", "status": "done"},
+            {"content": "Write the plan tool", "status": "in_progress"},
+            {"content": "Wire it into the CLI", "status": "pending"},
         ]
     })
 
     assert result.ok is True
     assert len(state.steps) == 3
-    assert state.steps[0].content == "Đọc cấu trúc project"
+    assert state.steps[0].content == "Read the project layout"
     assert state.steps[1].status == "in_progress"
     assert "📋 Plan:" in result.output
-    assert "Wire vào CLI" in result.output
+    assert "Wire it into the CLI" in result.output
 
 
 def test_execute_defaults_status_to_pending():
     state = PlanState()
     tool = PlanTool(state)
 
-    result = tool.execute({"steps": [{"content": "Bước không ghi status"}]})
+    result = tool.execute({"steps": [{"content": "Step with no status"}]})
 
     assert result.ok is True
     assert state.steps[0].status == "pending"
@@ -90,25 +92,25 @@ def test_re_plan_overwrites_whole_list():
 # ---------------------------------------------------------------------------
 
 def test_render_empty():
-    assert PlanState().render() == "(kế hoạch trống)"
+    assert PlanState().render() == "(empty plan)"
 
 
 def test_render_glyphs_match_status():
     state = PlanState()
     state.set_steps([
-        PlanStep(content="đã xong", status="done"),
-        PlanStep(content="đang làm", status="in_progress"),
-        PlanStep(content="chờ", status="pending"),
+        PlanStep(content="finished step", status="done"),
+        PlanStep(content="current step", status="in_progress"),
+        PlanStep(content="waiting step", status="pending"),
     ])
     out = state.render()
 
-    assert "✓ 1. đã xong" in out
-    assert "▶ 2. đang làm" in out
-    assert "☐ 3. chờ" in out
+    assert "✓ 1. finished step" in out
+    assert "▶ 2. current step" in out
+    assert "☐ 3. waiting step" in out
 
 
 # ---------------------------------------------------------------------------
-# 3. Schema cleaner — nested model không để sót $ref/$defs
+# 3. Schema cleaner: no $ref/$defs left from the nested model
 # ---------------------------------------------------------------------------
 
 def test_plan_schema_has_no_ref_after_cleaning():
@@ -137,4 +139,3 @@ def test_cleaner_still_strips_flat_keys():
     assert "additionalProperties" not in cleaned
     assert "title" not in cleaned["properties"]["x"]
     assert cleaned["properties"]["x"]["type"] == "string"
-    

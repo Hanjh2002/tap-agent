@@ -44,7 +44,7 @@ def resolve_within_roots(raw_path: str, roots: Sequence[Path]) -> Path:
             input from the LLM.
     """
     if not roots:
-        raise ValueError("roots không được rỗng")
+        raise ValueError("roots must not be empty")
 
     candidate = Path(raw_path)
     if not candidate.is_absolute():

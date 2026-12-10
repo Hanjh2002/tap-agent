@@ -1,4 +1,6 @@
-"""Test ToolRegistry."""
+"""Tests for ToolRegistry: lookup by name, and execute() turning every failure
+(unknown tool, invalid arguments, a tool that raises) into ToolResult(ok=False).
+"""
 
 from __future__ import annotations
 
@@ -8,7 +10,7 @@ from tap.tools.base import BaseTool, ToolResult
 from tap.tools.registry import ToolRegistry
 
 
-# ---------- Fake tools cho test ----------
+# ---------- Fake tools ----------
 
 class EchoArgs(BaseModel):
     text: str
@@ -59,18 +61,18 @@ def test_registry_execute_success() -> None:
 
 
 def test_registry_execute_unknown_tool() -> None:
-    """Unknown tool → ToolResult(ok=False), KHÔNG raise."""
+    """An unknown tool name gives ToolResult(ok=False) instead of raising."""
     registry = ToolRegistry([EchoTool()])
 
     result = registry.execute("nonexistent", {})
 
     assert result.ok is False
     assert "unknown tool" in result.output.lower()
-    assert "echo" in result.output  # gợi ý tool có sẵn
+    assert "echo" in result.output  # the error lists the available tools
 
 
 def test_registry_execute_invalid_args() -> None:
-    """Args sai → ToolResult(ok=False), KHÔNG raise."""
+    """Arguments that fail validation give ToolResult(ok=False) instead of raising."""
     registry = ToolRegistry([EchoTool()])
 
     result = registry.execute("echo", {"wrong_field": "hi"})
@@ -79,7 +81,7 @@ def test_registry_execute_invalid_args() -> None:
 
 
 def test_registry_catches_tool_exception() -> None:
-    """Tool crash → ToolResult(ok=False), KHÔNG propagate exception."""
+    """An exception inside a tool is caught and returned as ToolResult(ok=False)."""
     registry = ToolRegistry([CrashingTool()])
 
     result = registry.execute("crash", {"text": "hi"})

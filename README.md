@@ -4,7 +4,7 @@
 
 tap is a coding agent rebuilt from scratch to understand how these systems actually work under the hood. It's inspired by [tau](https://github.com/huggingface/tau), and deliberately kept small — a clear architecture and a real test suite matter more here than feature count.
 
-**Python 3.12+ · Gemini · 158 tests (no API key required to run them)**
+**Python 3.12+ · Gemini · 199 tests (no API key required to run them)**
 
 ## Features
 
@@ -39,7 +39,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 - **`update_plan` rewrites the whole plan on each call** rather than mutating individual steps, so the agent can re-plan mid-task naturally.
 - **Providers are a Protocol and tool arguments are validated with pydantic**, so a malformed response from the LLM produces a clean error instead of a crash.
 - **Path safety is centralized.** Every filesystem tool resolves paths through one helper that rejects anything outside the allowed roots — `write`/`edit`/`bash` are locked to the project directory; `read` is additionally allowed inside configured skill roots, on the principle of least privilege.
-- **Interrupting a turn never corrupts the transcript.** If a run is cancelled mid-tool-call (Ctrl+C), any tool call left without a matching result is patched with a synthetic "cancelled" result before the next turn starts, so the next provider request stays valid.
+- **Interrupting a turn never corrupts the transcript.** If a run is cancelled mid-tool-call (Ctrl+C), or tap is killed and the session is resumed later, every tool call left without a result gets a synthetic "cancelled" result, so the next provider request stays valid.
 
 ## Quick start
 
