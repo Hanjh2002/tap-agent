@@ -9,9 +9,9 @@
 | PR | Nhánh | Nội dung | Ước lượng (gồm thời gian học) | Trạng thái |
 |---|---|---|---|---|
 | 0 | `chore/add-claude-md` | Chuẩn bị | 0.5h | ☑ |
-| 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ◐ |
+| 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ☑ |
 | 2 | `fix/bash-process-tree` | #2 | 6–10h | ☐ |
-| 3 | `fix/bash-blocklist` | #4 | 2–3h | ☐ |
+| 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ◐ |
 | 4 | `fix/read-edit-edges` | #3, #5, E, F | 4–6h | ☐ |
 | 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h | ☐ |
 | 6 | `fix/session-cli` | #6, #8 | 3–4h | ☐ |
@@ -30,7 +30,7 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 
 | # | Câu hỏi | Mặc định nếu chưa quyết | Cần chốt trước |
 |---|---|---|---|
-| Q1 | Lớp xin phép người dùng (human-in-the-loop) làm ngay đợt này, hay để sang giai đoạn nâng cấp? | Để sang nâng cấp; đợt này chỉ sửa README cho đúng | PR 3 |
+| Q1 | ~~Lớp xin phép người dùng (human-in-the-loop) làm ngay đợt này, hay để sang giai đoạn nâng cấp?~~ **Đã chốt 2026-12-10:** làm luôn trong PR 3, theo kiểu allowlist (xem PR 3, phần B) | — | PR 3 |
 | Q2 | Throttle mặc định: giữ 10 RPM (an toàn với gói free) hay 0 (nhanh, dựa vào retry khi gặp 429)? | Giữ 10 và cho phép cấu hình | PR 5 |
 | Q3 | `/clear` sẽ tạo session mới như `/new`, hay chỉ ghi một dấu mốc vào file cũ? | Tạo session mới | PR 6 |
 | Q4 | `.tap-sessions` giữ trong repo hay chuyển ra `~/.tap/sessions/`? | Giữ nguyên, xem lại khi nâng cấp | sau đợt này |
@@ -95,7 +95,21 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
 
 ---
 
-## PR 3 — Blocklist của `bash`
+## PR 3 — Blocklist của `bash` và lớp xin phép người dùng
+
+> **Đọc phần này trước nếu đang mở chat mới.** PR 3 được làm **trước PR 2**. Hai PR sửa hai vùng tách nhau trong `bash.py`: PR 3 sửa `_DANGEROUS_PATTERNS`/`_is_dangerous`, còn PR 2 sửa khối `subprocess.run` trong `_run`. Vì vậy không có xung đột, và thứ tự trong bảng giữ nguyên.
+> **Mục tiêu:** merge xong trong **thứ 5–6 (2026-12-10 → 11)**, để cuối tuần không còn việc dở trên máy công ty.
+
+### Kế hoạch 2 ngày
+
+| Ngày | Phần | Commit dự kiến |
+|---|---|---|
+| T5 2026-12-10 | **A.** Blocklist: khái niệm → test bảng (fail) → regex → sửa README | `fix(bash): match blocklist by command position, not substring (#4)` |
+| T6 2026-12-11 | **B.** Lớp xin phép: chốt các câu B1–B4 → test (fail) → wrapper cho `tool_executor` → thử tay → mở PR | `feat(cli): ask before running bash commands outside an allowlist` |
+
+**Phương án dự phòng:** nếu chiều thứ 6 phần B chưa xong, mở PR chỉ gồm phần A và merge, còn phần B thì push lên một nhánh riêng (`feat/permission-layer`). Như vậy máy khác pull về là làm tiếp được, không phải xử lý conflict.
+
+Mỗi phần đi theo vòng lặp trong [`CLAUDE.md`](../CLAUDE.md): khái niệm → vì sao hỏng → gợi ý → **test fail trước** → sửa → review diff.
 
 ### #4 — Vừa chặn nhầm vừa dễ lách, và README nói quá
 
@@ -108,9 +122,38 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
   - So khớp chuỗi con khác với regex có ranh giới từ (`\b`).
   - **Mô hình mối đe doạ (threat model):** blocklist không bao giờ đầy đủ, vì có vô số cách viết khác nhau cho cùng một hành động. An toàn thật đến từ allowlist cộng với việc hỏi người dùng (Q1).
 - **Gợi ý:** dùng regex với `\b`; bổ sung các mẫu còn thiếu; sửa README cho trung thực.
-- [ ] Test dạng bảng với `pytest.mark.parametrize`, gồm cả lệnh phải chặn và lệnh phải cho qua
-- [ ] Chuyển sang regex
-- [ ] Sửa README
+- **⚠ Bổ sung 2026-12-10, gợi ý `\b` ở trên chưa đủ:** `\bshutdown\b` **vẫn khớp** `grep -rn "shutdown" src`, vì "shutdown" ở đó là một từ trọn vẹn. `\b` chỉ sửa được loại chặn nhầm "chuỗi con nằm giữa từ" (vd `reformat ` khớp `format `). Câu hỏi cần trả lời trước khi viết regex: *tên lệnh nguy hiểm nằm ở **vị trí** nào trong một dòng shell?* Gợi ý: đầu dòng, hoặc ngay sau `;`, `&&`, `||`, `|`.
+- **Nơi README nói quá** (đã kiểm trên `main` @ `076609e`): dòng 20 (*"filesystem access is confined to the project directory"*) và dòng 41 (*"`write`/`edit`/`bash` are locked to the project directory"*). `bash` chỉ **bắt đầu** ở thư mục project; nó vẫn `cd ..` được, hoặc ghi vào đường dẫn tuyệt đối. Mô tả tool trong `bash.py` (`description`, câu "Dangerous commands … are blocked") cũng nên xem lại.
+- [x] Test dạng bảng với `pytest.mark.parametrize`, gồm cả lệnh phải chặn và lệnh phải cho qua. Các phản ví dụ phải có trong bảng: `grep -rn "shutdown" src` (cho qua); `rm -f -r x`, `find . -delete`, `git clean -fdx`, `git reset --hard`, `Remove-Item -Recurse` (chặn); một lệnh nguy hiểm đứng sau `&&` (chặn)
+- [x] Xác nhận test **fail đúng lý do** trên code cũ (17 `AssertionError`, không có lỗi import/kiểu)
+- [x] Chuyển sang regex (`START`, `SEG`, đệ quy cho `bash -c`/`cmd /c`); 2 giới hạn ghi bằng `xfail(strict=True)`
+- [x] Test bất biến: không mẫu nào khớp chuỗi rỗng
+- [x] Sửa README (dòng 20, 41), `description` và docstring `bash.py`; CHANGELOG mục Fixed/Internal. Test: 236 → 284
+- **Ghi chú đã học được:**
+
+### B — Lớp xin phép người dùng (Q1, chốt 2026-12-10)
+
+- **Thiết kế đã chốt: kiểu C, tức allowlist kết hợp blocklist.**
+  - Lệnh khớp blocklist → **chặn hẳn**, không hỏi (giữ hành vi của phần A).
+  - Lệnh khớp allowlist (chỉ đọc: `ls`, `dir`, `git status`, `git diff`, `pytest`, …) → chạy luôn.
+  - Còn lại → **hỏi người dùng** trước khi chạy.
+- **Vì sao không chỉ hỏi lệnh nguy hiểm (kiểu B):** gọi D là tập lệnh nguy hiểm, S là tập lệnh an toàn; cả hai đều không liệt kê đầy đủ được.
+  - Blocklist xấp xỉ D từ bên trong. Phần thiếu lọt qua **mà không hỏi**, nên lỗi rơi về phía nguy hiểm.
+  - Allowlist xấp xỉ S từ bên trong. Phần thiếu bị **hỏi thừa**, nên lỗi rơi về phía an toàn.
+  - Hỏi mọi lệnh (kiểu A) thì người dùng sẽ bấm "y" theo phản xạ, và việc hỏi mất tác dụng.
+- **Phản ví dụ phải xử lý:** `ls && rm -rf x` bắt đầu bằng `ls`. Nếu chỉ xét từ đầu tiên thì lệnh này lọt allowlist. Allowlist phải xét **mọi đoạn** của lệnh, hoặc coi mọi lệnh có toán tử nối (`&&`, `|`, `;`, `>`…) là "phải hỏi".
+- **Chỗ gắn vào code:** `AgentHarness` nhận `tool_executor` (`src/tap/harness.py`, docstring dòng 9–11 đã dự tính cho việc này); `cli.py` đang truyền `registry.execute` (dòng 216 trên `main` @ `076609e`). Bọc hàm này lại, **không sửa Agent**.
+- **Câu hỏi cần chốt đầu ngày thứ 6:**
+  - **B1.** Chế độ one-shot (`tap "..."`, hàm `run_one_shot`) không có người trả lời. Khi đó từ chối, cho chạy, hay thêm cờ `--yes`?
+  - **B2.** Người dùng từ chối thì trả `ToolResult` gì, để model hiểu và không thử lại y hệt?
+  - **B3.** Ctrl+C đúng lúc đang hỏi: `input()` ném `KeyboardInterrupt`, nhưng `_safe_execute` chỉ bắt `Exception`, nên exception này đi lên `finally` của Harness và chạy `cancel_pending_tool_calls`. Cần test lại bất biến của PR 1 ("k lời gọi → k kết quả") cho ca này.
+  - **B4.** Áp dụng cho cả `write`/`edit`, hay chỉ `bash`? Mặc định: chỉ `bash` cho vừa 2 ngày; `write`/`edit` chuyển sang danh sách nâng cấp.
+- [ ] Chốt B1–B4 (ghi kết quả vào đây)
+- [ ] Test: monkeypatch `input()`; mỗi nhánh y / n / Ctrl+C có test riêng; thêm test cho phản ví dụ `ls && …`
+- [ ] Xác nhận test fail đúng lý do
+- [ ] Cài wrapper và nối vào `cli.py`
+- [ ] Thử tay với Gemini thật: một lệnh được allowlist, một lệnh phải hỏi (trả lời y rồi n), Ctrl+C lúc đang hỏi rồi gõ tiếp
+- [ ] Sửa README: mục Features và Design notes, mô tả đúng cơ chế mới
 - **Ghi chú đã học được:**
 
 ---
@@ -234,11 +277,12 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
 
 - [ ] Toàn bộ test pass; test suite chạy dưới 10s; `test_bash_timeout` dưới 3s
 - [ ] Chạy tay một kịch bản thật: đọc file → sửa → chạy test → Ctrl+C giữa chừng → gõ tiếp → `/resume`
-- [ ] Chốt Q1 và Q4
+- [x] Chốt Q1 (2026-12-10: làm trong PR 3)
+- [ ] Chốt Q4
 
 ## Danh sách nâng cấp (sau đợt này, chưa ước lượng)
 
-- Lớp xin phép người dùng cho `bash`, `write` và `edit` (bọc `tool_executor`)
+- Lớp xin phép cho `write` và `edit` (phần `bash` làm trong PR 3, tuỳ theo B4)
 - Quản lý context: đếm token, cắt kết quả tool cũ, compaction
 - Streaming: đổi Protocol của provider để trả về delta
 - Lưu plan vào session
