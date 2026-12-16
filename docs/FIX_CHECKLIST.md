@@ -9,9 +9,9 @@
 | PR | Nhánh | Nội dung | Ước lượng (gồm thời gian học) | Trạng thái |
 |---|---|---|---|---|
 | 0 | `chore/add-claude-md` | Chuẩn bị | 0.5h | ☑ |
-| 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ◐ |
+| 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ☑ |
 | 2 | `fix/bash-process-tree` | #2 | 6–10h | ☐ |
-| 3 | `fix/bash-blocklist` | #4 | 2–3h | ☐ |
+| 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ◐ |
 | 4 | `fix/read-edit-edges` | #3, #5, E, F | 4–6h | ☐ |
 | 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h | ☐ |
 | 6 | `fix/session-cli` | #6, #8 | 3–4h | ☐ |
@@ -30,7 +30,7 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 
 | # | Câu hỏi | Mặc định nếu chưa quyết | Cần chốt trước |
 |---|---|---|---|
-| Q1 | Lớp xin phép người dùng (human-in-the-loop) làm ngay đợt này, hay để sang giai đoạn nâng cấp? | Để sang nâng cấp; đợt này chỉ sửa README cho đúng | PR 3 |
+| Q1 | ~~Lớp xin phép người dùng (human-in-the-loop) làm ngay đợt này, hay để sang giai đoạn nâng cấp?~~ **Đã chốt 2026-12-10:** làm luôn trong PR 3, theo kiểu allowlist (xem PR 3, phần B) | — | PR 3 |
 | Q2 | Throttle mặc định: giữ 10 RPM (an toàn với gói free) hay 0 (nhanh, dựa vào retry khi gặp 429)? | Giữ 10 và cho phép cấu hình | PR 5 |
 | Q3 | `/clear` sẽ tạo session mới như `/new`, hay chỉ ghi một dấu mốc vào file cũ? | Tạo session mới | PR 6 |
 | Q4 | `.tap-sessions` giữ trong repo hay chuyển ra `~/.tap/sessions/`? | Giữ nguyên, xem lại khi nâng cấp | sau đợt này |
@@ -95,23 +95,45 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
 
 ---
 
-## PR 3 — Blocklist của `bash`
+## PR 3 — Blocklist của `bash` và lớp xin phép người dùng
 
-### #4 — Vừa chặn nhầm vừa dễ lách, và README nói quá
+**Bất biến được giữ:**
+- Không lệnh bash nào chạy mà người dùng **không biết**: mỗi lệnh rơi vào đúng một trong ba lớp *block* / *allow* / *ask*, và mọi thứ không chắc chắn đều rơi về *ask*.
+- Thứ người dùng nhìn thấy **chính là** lệnh sẽ chạy.
 
-- **Bất biến bị vi phạm:** README khẳng định *"filesystem access is confined to the project directory"*. Điều này sai: `bash` không bị giới hạn gì ngoài thư mục làm việc (cwd).
-- **Nơi xảy ra:** [`tools/bash.py:23-51`](../src/tap/tools/bash.py#L23-L51) và README (mục Features, Design notes).
-- **Bằng chứng:**
-  - Bị chặn nhầm: `grep -rn "shutdown" src`.
-  - Lọt qua: `rm -f -r`, `find . -delete`, `git clean -fdx`, `git reset --hard`, `shutil.rmtree`, `Remove-Item -Recurse`.
-- **Khái niệm:**
-  - So khớp chuỗi con khác với regex có ranh giới từ (`\b`).
-  - **Mô hình mối đe doạ (threat model):** blocklist không bao giờ đầy đủ, vì có vô số cách viết khác nhau cho cùng một hành động. An toàn thật đến từ allowlist cộng với việc hỏi người dùng (Q1).
-- **Gợi ý:** dùng regex với `\b`; bổ sung các mẫu còn thiếu; sửa README cho trung thực.
-- [ ] Test dạng bảng với `pytest.mark.parametrize`, gồm cả lệnh phải chặn và lệnh phải cho qua
-- [ ] Chuyển sang regex
-- [ ] Sửa README
-- **Ghi chú đã học được:**
+**Đã làm:**
+
+| Phần | Trước | Sau |
+|---|---|---|
+| A. Blocklist (#4) | So khớp chuỗi con: chặn nhầm `grep -rn "shutdown" src`, để lọt `rm -f -r`, `git clean -fdx`, `git reset --hard`, `find . -delete`, `Remove-Item -Recurse` | Regex chỉ khớp ở **vị trí lệnh** (đầu dòng hoặc sau `;` `&` `&&` `\|` `\|\|`); `bash -c`/`cmd /c` được bóc ra và kiểm đệ quy. README không còn nói `bash` bị giới hạn trong project. Commit `3c50237` |
+| B. Lớp xin phép | Model chạy mọi lệnh không bị blocklist chặn, không hỏi ai | `tap.permissions`: block → allow → ask. Allowlist gồm `ls`, `dir`, `pwd`, `git status/diff/log/show`, sau 4 điều kiện loại trừ (ký tự không in được, toán tử shell, lệnh rỗng, `--output`). Bọc `tool_executor` nên Agent và Harness không đổi |
+| B. REPL | — | In đủ lệnh rồi hỏi `[y/N]`; Enter/EOF = không; Ctrl+C = huỷ cả lượt, transcript vẫn hợp lệ. Lệnh có ký tự điều khiển hiện bằng `repr` kèm cảnh báo |
+| B. One-shot | — | Từ chối mọi lệnh loại *ask*, **không đọc stdin** (`echo y \| tap "..."` không duyệt được), báo ra stderr kèm cách chạy bằng REPL |
+| B. Nối vào CLI | `tool_executor=registry.execute` | `build_agent_and_harness(*, ask)` bắt buộc truyền; `_pick_ask` chọn chính sách bằng đúng điều kiện `main` dùng để chọn chế độ |
+| Lỗ `git.bat` (Windows) | cmd.exe tìm chương trình trong cwd trước `PATH`: `write("git.bat")` rồi `git status` (được allow) chạy file giả | Process con nhận bản sao env cộng `NoDefaultCurrentDirectoryInExePath=1` |
+| B. Câu trả lời của `ask` | — | `ask` trả về `Decision` (`APPROVED` / `DECLINED` / `UNAVAILABLE`) thay vì `bool`. Lệnh chỉ chạy khi `decision is Decision.APPROVED`; mọi giá trị khác, kể cả giá trị lạ, đều không chạy |
+| Thông báo cho model | Model không biết có bước xin phép; câu từ chối gộp hai lý do ("declined, or could not be asked"), nên model đoán sai lý do rồi tự đi đọc code để điều tra | Mô tả tool `bash` nói rõ lệnh cần người dùng duyệt trong terminal, và model không thấy câu hỏi. Câu từ chối: `ok=False`, nêu lệnh, đúng **một** lý do (`USER_DECLINED_NOTE` hoặc `CANNOT_ASK_NOTE`), "không chạy lại, không đổi biến thể" |
+
+Test: 236 → 284 (phần A) → **394** (phần B; 3 xfail có chủ đích). Toàn bộ chạy không cần API key.
+
+**Học được (ngắn):**
+- Blocklist xấp xỉ tập nguy hiểm từ bên trong, nên phần thiếu **lọt qua im lặng**; allowlist xấp xỉ tập an toàn từ bên trong, nên phần thiếu chỉ **hỏi thừa**. Chọn sai số rơi về phía an toàn.
+- `\b` không sửa được chặn nhầm khi từ khoá là một từ trọn vẹn; câu hỏi đúng là "tên lệnh nằm ở **vị trí** nào".
+- Hiển thị phải là đơn ánh: in thẳng `\r` thì hai lệnh khác nhau trông như nhau.
+- Allowlist kiểm **tên**, nhưng thứ chạy là **file**; tên được phân giải theo cwd mà model ghi được.
+- `env=` **thay** toàn bộ môi trường, không cộng thêm. Test phụ thuộc biến môi trường của terminal là có giả thiết ẩn (`monkeypatch.delenv`).
+- Test pass vô nghĩa: assert luôn đúng (`"@echo …" not in output`, `all(tuple khác rỗng)`), lời gọi thiếu nhiều tham số cùng lúc, ca test không đi vào nhánh cần kiểm. Cách bắt: mutation check, và "chỉ bỏ đúng một giả thiết".
+- Chỉ test bất biến mà sai thì không ai thấy hoặc có hậu quả; thứ sai là thấy ngay và vô hại (trình bày) thì kiểm bằng mắt.
+- Nối chuỗi ngầm: tiền tố `f` chỉ áp cho đúng chuỗi mang nó.
+- Phần tử `Enum` luôn truthy: `if decision:` cho mọi lời từ chối chạy lệnh. So sánh bằng `is`, và có test canh giữ đưa vào cả giá trị sai kiểu (`True`, `"approved"`, `None`).
+- `in` trên chuỗi so từng ký tự, không hiểu nghĩa: `"not ask"` không khớp "could not **be** asked". Test về câu chữ so với **hằng số** dùng chung, không đoán cụm từ.
+- Thông tin đúng chưa đủ, model còn phải **tin** được: nếu không biết có bước xin phép, nó coi "the user declined" là lỗi môi trường.
+
+**Còn lại trước khi merge:**
+- [x] Thử tay REPL và one-shot với Gemini thật
+- [ ] Commit, mở PR, merge
+
+**Giới hạn đã biết** (chuyển sang danh sách nâng cấp): `write`/`edit` vẫn ghi file không hỏi; `git diff --no-index` đọc được file ngoài project; `.git/config` có thể khiến `git diff`/`git log` chạy chương trình; one-shot vẫn trả exit code 0 khi có lệnh bị từ chối.
 
 ---
 
@@ -234,11 +256,20 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
 
 - [ ] Toàn bộ test pass; test suite chạy dưới 10s; `test_bash_timeout` dưới 3s
 - [ ] Chạy tay một kịch bản thật: đọc file → sửa → chạy test → Ctrl+C giữa chừng → gõ tiếp → `/resume`
-- [ ] Chốt Q1 và Q4
+- [x] Chốt Q1 (2026-12-10: làm trong PR 3)
+- [ ] Chốt Q4
 
 ## Danh sách nâng cấp (sau đợt này, chưa ước lượng)
 
-- Lớp xin phép người dùng cho `bash`, `write` và `edit` (bọc `tool_executor`)
+- Lớp xin phép cho `write` và `edit` (phần `bash` làm trong PR 3, B4). **Ưu tiên cao nhất:** ghi file không hỏi là gốc của các lỗ `git.bat`, `conftest.py` và `.git/config` ghi ở PR 3
+- Rủi ro cấu hình git: `.git/config` nằm trong project nên `write`/`edit` ghi được; một số mục (vd `diff.external`) khiến `git diff`/`git log -p` (đang được allow) chạy chương trình tuỳ ý
+- One-shot: cờ `--yes`, hoặc file chính sách allowlist theo dự án cho script/CI (chỉ cần truyền một hàm `ask` khác)
+- One-shot "fail loud": có lệnh bị từ chối thì gom lại, in tóm tắt ở cuối (sau câu trả lời) và trả exit code khác 0 (hiện `run_one_shot` chỉ báo lỗi khi gặp `agent_error`, nên CI sẽ báo thành công; câu trả lời cuối của model cũng có thể mô tả kết quả "như thể đã chạy")
+- `git diff --no-index <a> <b>` khớp allowlist nhưng so sánh được hai file bất kỳ trên đĩa, tức đọc được file ngoài project. Cách sửa nhỏ: thêm điều kiện loại trừ token `--no-index`, cùng kiểu `--output`
+- Hiển thị: thêm lý do vào dòng `✗ bash` (cần thêm trường vào `ToolCallEndEvent`); tuỳ chọn ẩn/thu gọn thinking; làm mờ thinking ở one-shot khi `stderr.isatty()`
+- Lập luận của model lọt vào câu trả lời. Session `20261216-153150` (dòng 7 và 9): `thinking` rỗng, còn `text` chứa đoạn lập luận tiếng Anh ("Ah… Wait, why did that happen?") dính liền vào câu trả lời tiếng Việt ("…their request.Lệnh…"). Giả thuyết (chưa kiểm): Gemini trả lập luận thành part văn bản **không** có cờ `thought=True`, nên `_parse_response` ([`providers/gemini.py`](../src/tap/providers/gemini.py)) xếp nó vào `text`, rồi `"".join` nối các part mà không có dấu phân cách. Kiểm trước khi sửa: tạm log số part và cờ `thought` của từng part. Liên quan: phần thinking tóm tắt luôn bằng tiếng Anh, vì chỉ thị ngôn ngữ trong `prompt.py` chỉ áp cho câu trả lời
+- Sandbox ở tầng hệ điều hành cho `bash` (giới hạn thiệt hại khi các lớp kiểm tra đều sai)
+- Đổi tên `_is_dangerous` thành `is_dangerous` (đang được `permissions.py` import dù có dấu `_`)
 - Quản lý context: đếm token, cắt kết quả tool cũ, compaction
 - Streaming: đổi Protocol của provider để trả về delta
 - Lưu plan vào session
@@ -255,3 +286,6 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
 | 2026-11-18→20 | công ty | Học nền cho PR 1 qua câu hỏi kiểm tra: transcript, sinh ID, lần theo Ctrl+C, cây exception, Harness/Agent; phân tích session thật; gặp 429 ngày 19 | Tóm tắt ở mục PR 1; ghi chú #10, D |
 | 2026-11-23 | công ty | Bài 0 (câu 503): lần theo vòng retry của `generate`, vai trò người phiên dịch, model không có trí nhớ, `max_iterations` và `max_retries` | Lỗi hàng rào (dính 2 lần); ca tập rỗng làm "never reached" sai; lọc exception theo class và theo giá trị; kết luận đúng nhưng lý do phải chịu được phản ví dụ. Ghi chú ở #9, #11 |
 | 2026-12-09→10 | công ty | PR 1: sửa #1 (Agent + Provider), #1b (oracle), #7 (`/resume`); thử tay với Gemini thật; 3 commit `83a0376`, `bfb8876`, `8c8df04` | Vấn đề oracle; test phải fail đúng lý do; `finally` không chạy khi bị kill; thứ tự vá sau `set_on_message` (chứng minh bằng bất biến RAM = file) |
+| 2026-12-14 | công ty | PR 3 phần B: chốt B1–B4 và allowlist; sửa `ask_in_terminal` (escape ký tự điều khiển + cảnh báo); bước block của `classify`; xác nhận lỗ `git.bat` của cmd.exe | Hiển thị phải là đơn ánh (in thẳng `\r` thì hai lệnh khác nhau trông như nhau); test pass vô nghĩa khi ca test bắt đầu bằng lệnh không nằm trong allowlist; `"r\r"` khác `r"\r"`; list khác tuple khi so `==`; an toàn nằm ở lớp bọc ngoài model, không nằm trong model |
+| 2026-12-15→16 | công ty | PR 3 phần B: vá `NoDefaultCurrentDirectoryInExePath` (vá trước, test sau + mutation check); nối lớp xin phép vào CLI (`_pick_ask`, `ask` bắt buộc); sửa câu từ chối cho đúng ở one-shot; tách dòng thông báo cho dễ đọc; bỏ mã kế hoạch (PR/B4/…) khỏi comment; README, CHANGELOG | Vá trước rồi tạm gỡ bản vá để thấy test đỏ cũng chứng minh được test có tác dụng; `env=` thay toàn bộ môi trường; test phụ thuộc biến môi trường của terminal; assert luôn đúng và lời gọi thiếu nhiều tham số cùng lúc làm test xanh vô nghĩa; tiền tố `f` chỉ áp cho một chuỗi |
+| 2026-12-16 | công ty | PR 3 phần B: `ask` trả về `Decision` (viết test trước, sửa `src/` hai nhịp để thấy lỗi gộp lý do thành test đỏ); hằng số lý do; mô tả tool `bash` nhắc bước xin phép; rút gọn docstring test; ghi lỗi lập luận lọt vào `text` sang danh sách nâng cấp | Enum luôn truthy; test câu chữ so với hằng số; model cần biết cơ chế tồn tại mới tin thông tin đúng |

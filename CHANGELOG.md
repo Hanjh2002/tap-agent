@@ -5,6 +5,12 @@ All notable changes to `tap` are documented here. Format loosely follows [Keep a
 ## [Unreleased]
 
 ### Added
+- **Permission layer for `bash` (`tap.permissions`).** Each command is classified as *block* (blocklist match, refused without asking), *allow* (a plain read-only command: `ls`, `dir`, `pwd`, `git status`, `git diff`, `git log`, `git show`, with no shell operators, hidden characters or `--output`) or *ask* (everything else). It wraps the Harness `tool_executor`, so the Agent and Harness are unchanged.
+  - REPL: the full command is shown before the question and runs only on `y`/`yes`; Enter or end of input means no. A command with non-printable characters is shown with `repr()` plus a warning, so a `\r` or ANSI code cannot make it look like another command. Ctrl+C at the prompt cancels the whole turn and the transcript stays valid.
+  - One-shot: commands that need approval are refused without reading stdin (so `echo y | tap "..."` cannot approve them), and the refusal is printed to stderr with how to run it from the REPL.
+  - An `ask` policy returns a `Decision` (`APPROVED`, `DECLINED` or `UNAVAILABLE`), not a `bool`. The command runs only when the answer `is Decision.APPROVED`; any other value, including one outside `Decision`, refuses it.
+  - The model receives `ok=False` with the command, exactly one reason (the user declined at the prompt, or this mode cannot ask), and a "not approved, do not retry or rephrase it" message; a blocked command gets its own "blocked for safety" message. The `bash` tool description tells the model that most commands need the user's approval in a prompt it cannot see, so a refusal is not mistaken for an environment error.
+  - `build_agent_and_harness` takes a required keyword-only `ask`; `_pick_ask` chooses the policy from the same condition `main` uses to pick the mode.
 - **`/config` slash command.** Prints each setting's effective value and its source (`env var`, `.env`, `entered this session`, or `default`) plus the path of the `.env` being read. The API key is shown as its last 4 characters only.
 
 ### Changed
@@ -19,9 +25,17 @@ All notable changes to `tap` are documented here. Format loosely follows [Keep a
 - **Tool call ids are unique.** The Gemini provider keeps the id Gemini sends (`function_call.id`) or generates one with `uuid4`, instead of `call_<part index>_<tool name>`, and sends it back in both `FunctionCall` and `FunctionResponse`. *(bfb8876)*
 - **`/resume` repairs a session cut off mid-turn.** If tap was killed while a tool ran, the session file ended with unanswered tool calls and the first request after `/resume` failed. They are now answered as cancelled on load, written to the resumed file, and the number repaired is printed. *(8c8df04)*
 
+- **`bash` blocklist matches commands, not substrings.** Patterns are now regexes that match only in command position (start of the line or after `;`, `&`, `&&`, `|`, `||`). Harmless commands that used to be blocked now run (`grep -rn "shutdown" src`, `ruff format src`, `git commit -m "reformat code"`, `chmod -r file`, `echo x > /dev/null`), and destructive ones that slipped through are now blocked (`rm -f -r x`, `rm --recursive x`, `sudo<TAB>ls`, `git clean -fdx`, `git reset --hard`, `find . -delete`, `Remove-Item -Recurse`, the spaced fork bomb `:(){ :|:& };:`). A shell running a string (`bash -c '...'`, `cmd /c "..."`) is unwrapped and checked recursively. *(#4)*
+- README and the `bash` tool description no longer claim that `bash` is confined to the project directory: it only starts there. *(#4)*
+
+### Security
+- **`bash` no longer runs programs from the project directory by bare name on Windows.** cmd.exe looked for a program in the current directory before `PATH`, so after `write("git.bat", ...)` an allowlisted `git status` ran `git.bat`. The child process now gets `NoDefaultCurrentDirectoryInExePath=1` on top of a copy of the current environment. An explicit path (`.\git.bat`) still runs, but it is not on the allowlist, so the user is asked first.
+
 ### Internal
 - `assert_no_orphaned_tool_calls` checks results by position and order instead of by id (it shared the bug it was meant to catch), and has its own tests in `tests/test_transcript_oracle.py`. *(83a0376)*
-- Test suite grew from 162 to 199 tests.
+- `_is_dangerous` is tested with a two-way table (`MUST_BLOCK` / `MUST_ALLOW`) that calls the predicate directly, so no dangerous command is ever executed by the tests; known gaps are recorded as strict `xfail` cases. Every blocklist pattern is checked not to match the empty string. *(#4)*
+- The permission layer is tested at three levels: `classify` tables in every direction (`AUTO_RUN`, `MUST_ASK`, block tables, and "everything `bash` blocks, `classify` blocks"), the wrapper with a fake `ask`/`inner`, and the wrapper inside a real Harness + Agent (Ctrl+C at the prompt leaves no unanswered tool call). A guard test feeds the wrapper every non-approving value, including wrongly typed ones (`True`, `"approved"`, `None`), since `Enum` members are always truthy; the refusal reasons are compared with shared constants, not guessed phrases. The `env=` argument of `subprocess.run` is guarded by a test that runs on every OS.
+- Test suite grew from 162 to 199 tests (PR 1), then to 284 (PR 3, part A; 2 of them expected failures), then to 394 (PR 3, part B; 3 expected failures).
 
 ## [0.4.0] 
 

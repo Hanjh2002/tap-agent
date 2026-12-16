@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import argparse
 import os
 import sys
@@ -31,6 +33,12 @@ from tap.prompt import build_system_prompt
 from tap.providers.gemini import GeminiProvider
 from tap.skills import load_skills, skill_roots
 from tap.storage import Session, SessionStore
+from tap.permissions import (
+    ask_in_terminal, 
+    make_permission_executor, 
+    deny_non_interactive,
+    Decision
+)
 from tap.tools.bash import BashTool
 from tap.tools.edit import EditTool
 from tap.tools.plan import PlanState, PlanTool
@@ -167,10 +175,14 @@ def build_agent_and_harness(
     session: Session,
     project_root: Path,
     settings: Settings | None = None,
+    *, ask: Callable[[str], Decision],
 ) -> tuple[Agent, AgentHarness, PlanState]:
     """Wire the provider, tools, system prompt, agent and harness together.
 
     Loads settings via load_settings() when `settings` is None.
+    `ask` has no default: every caller picks the approval policy on purpose
+    (see _pick_ask), and the harness runs tools through
+    make_permission_executor with it.
     Returns (agent, harness, plan_state) — the CLI needs the agent to load a past
     session on /resume, and plan_state to render /plan.
     """
@@ -213,7 +225,7 @@ def build_agent_and_harness(
     )
     harness = AgentHarness(
         agent=agent,
-        tool_executor=registry.execute,
+        tool_executor=make_permission_executor(registry.execute, ask),
     )
     return agent, harness, plan_state
 
@@ -549,10 +561,23 @@ def run_one_shot(harness: AgentHarness, prompt: str) -> int:
     return 1 if had_error else 0
 
 
+def _pick_ask(prompt: str | None) -> Callable[[str], Decision]:
+    """Choose how commands that need approval are handled in this run mode.
+
+    One-shot (a prompt was given): refuse without asking, since no person may
+    be there and stdin may be a pipe. REPL: ask in the terminal. The test is
+    the same truthiness check as `if args.prompt:` in main, so an empty prompt
+    picks the same mode in both places.
+    """
+    if prompt:
+        return deny_non_interactive
+    return ask_in_terminal
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="tap",
-        description="A mini coding agent for the terminal (v4).",
+        description="A mini coding agent for the terminal.",
     )
     parser.add_argument(
         "prompt",
@@ -573,10 +598,12 @@ def main() -> None:
     store = SessionStore(session_dir=args.session_dir)
     current_session = store.new_session()
 
+    ask = _pick_ask(args.prompt)
     agent, harness, plan_state = build_agent_and_harness(
         session=current_session,
         project_root=project_root,
         settings=settings,
+        ask=ask
     )
 
     if args.prompt:

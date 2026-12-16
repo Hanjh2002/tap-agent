@@ -14,6 +14,9 @@ Sections:
    the API key is masked, and no prompt appears when the key is configured.
 5. /resume (_cmd_resume, bug #7): a session file cut off mid-turn is repaired on
    load, in memory and on disk, and the repair is written to the resumed file.
+6. Permission policy: _pick_ask gives the REPL `ask_in_terminal` and one-shot
+   `deny_non_interactive`; build_agent_and_harness requires an `ask` and wraps
+   bash with it.
 
 Not covered: the REPL loop itself (input() and slash-command dispatch). It is
 interactive I/O and is checked by hand.
@@ -37,6 +40,7 @@ from tap.events import (
     ToolCallStartEvent,
 )
 from tap.messages import ToolResultMessage
+from tap.permissions import ask_in_terminal, deny_non_interactive, Decision
 from tap.storage import SessionStore
 
 from .test_agent import _StubProvider
@@ -65,7 +69,9 @@ def test_build_wires_thinking_budget(monkeypatch, tmp_path):
 
     session = SimpleNamespace(append=lambda _msg: None)
     agent, harness, plan_state = cli.build_agent_and_harness(
-        session=session, project_root=tmp_path
+        session=session, 
+        project_root=tmp_path,
+        ask=deny_non_interactive
     )
 
     # The agent keeps its provider in agent._provider (see agent.py).
@@ -85,7 +91,11 @@ def test_build_wires_thinking_budget_off(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
     session = SimpleNamespace(append=lambda _msg: None)
 
-    agent, _, _ = cli.build_agent_and_harness(session=session, project_root=tmp_path)
+    agent, _, _ = cli.build_agent_and_harness(
+        session=session, 
+        project_root=tmp_path,
+        ask=deny_non_interactive
+    )
 
     assert agent._provider._thinking_budget == 0
 
@@ -372,3 +382,97 @@ def test_resume_clean_session_writes_nothing(messages, tmp_path):
     assert session_X.path.read_text(encoding="utf-8") == before_text
     assert store_Y.load(session_Y.id) == []
     assert list(agent.messages) == store_X.load(session_X.id)
+
+
+# ---------------------------------------------------------------------------
+# 6. Permission policy: which `ask` each run mode uses, and that it is wired in
+# ---------------------------------------------------------------------------
+
+def test_pick_ask_one_shot_denies() -> None:
+    """With a prompt (one-shot), commands that need approval are refused."""
+    ask = cli._pick_ask("fix the bug")
+
+    assert ask is deny_non_interactive
+
+
+def test_pick_ask_repl_asks_in_terminal() -> None:
+    """With no prompt (REPL), the user is asked in the terminal."""
+    ask = cli._pick_ask(None)
+
+    assert ask is ask_in_terminal
+
+
+@pytest.mark.parametrize("prompt, expected_policy", [
+    pytest.param(None, ask_in_terminal, id="none_is_repl"),
+    pytest.param("", ask_in_terminal, id="empty_is_repl"),
+    pytest.param("hi", deny_non_interactive, id="text_is_one_shot"),
+])
+def test_pick_ask_agrees_with_run_mode(prompt, expected_policy) -> None:
+    """The policy matches the mode main() really runs.
+
+    main() opens the REPL when the prompt is falsy, so `tap ""` is a REPL and
+    must ask, not deny. A check like `prompt is not None` would get "" wrong.
+    """
+    ask = cli._pick_ask(prompt)
+
+    assert ask is expected_policy
+
+
+def test_build_harness_wraps_bash_with_given_ask(monkeypatch, tmp_path) -> None:
+    """The harness sends bash commands through the `ask` it was given.
+
+    The executor is called directly: going through harness.chat would call
+    the real Gemini provider. `python x.py` needs approval (not blocked, not
+    allowlisted), and fake_ask refuses, so nothing runs. If the harness still
+    used registry.execute, the command would run and `asked` stay empty.
+    """
+    fake_settings = SimpleNamespace(
+        gemini_api_key="fake-key",
+        tap_model="gemini-2.5-flash",
+        tap_language="auto",
+        tap_thinking="high",
+        tap_max_iterations=10,
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
+
+    session = SimpleNamespace(append=lambda _msg: None)
+    
+    asked = []
+    def fake_ask(command: str) -> Decision:
+        asked.append(command)
+        return Decision.DECLINED
+
+    _, harness, _ = cli.build_agent_and_harness(
+        session=session,
+        project_root=tmp_path,
+        ask=fake_ask
+    )
+
+    result = harness._executor("bash", {"command": "python x.py"})
+
+    assert asked == ["python x.py"]
+    assert result.ok is False
+    assert "not approved" in result.output
+
+
+def test_build_harness_requires_ask(monkeypatch, tmp_path) -> None:
+    """`ask` has no default: every caller must choose a policy on purpose.
+
+    Everything else is passed, so the TypeError can only come from the missing
+    `ask` (match="ask" checks the message too). load_settings is faked so that,
+    if a default were ever added, the call would not read the real .env or
+    prompt for a key.
+    """
+    fake_settings = SimpleNamespace(
+        gemini_api_key="fake-key",
+        tap_model="gemini-2.5-flash",
+        tap_language="auto",
+        tap_thinking="high",
+        tap_max_iterations=10,
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
+
+    session = SimpleNamespace(append=lambda _msg: None)
+    
+    with pytest.raises(TypeError, match="ask"):
+        cli.build_agent_and_harness(session=session, project_root=tmp_path)
