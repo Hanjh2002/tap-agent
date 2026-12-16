@@ -14,10 +14,16 @@ Sections:
   directions: MUST_BLOCK catches commands that slip through, MUST_ALLOW catches
   harmless commands that get blocked by mistake. Either list alone can be
   satisfied by a trivial `return True` / `return False`.
+- Child environment: on Windows, a bare program name must resolve through PATH,
+  never to a file of the same name in the project (`git.bat`). One test runs a
+  real shell (Windows only); one replaces `subprocess.run` with a fake that
+  records the arguments, so it runs everywhere and guards the `env=` argument.
 """
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import re
 from pathlib import Path
@@ -52,7 +58,7 @@ def test_bash_reports_nonzero_exit_code(tmp_path: Path) -> None:
 def test_bash_timeout(tmp_path: Path) -> None:
     """A command that runs past `timeout` is reported as timed out.
 
-    Known issue (#2, PR 2): only the shell is killed, so the sleeping grandchild
+    Known issue: only the shell is killed, so the sleeping grandchild
     keeps the pipes open and this test still takes ~5s instead of ~1s.
     """
     # Use Python's time.sleep instead of a shell `sleep`, which cmd.exe does not have.
@@ -116,7 +122,6 @@ def test_bash_runs_in_project_root(tmp_path: Path) -> None:
 
 # ---------- input_schema ----------
 
-
 def test_bash_input_schema_has_command_field(tmp_path: Path) -> None:
     """The schema sent to the model has `command` (required) and `timeout`."""
     schema = BashTool(project_root=tmp_path).input_schema
@@ -173,8 +178,9 @@ MUST_BLOCK = [
     r"cipher /w:C:\ ",                     # overwrite free disk space
     "diskpart",                            # partition tool
     # Known gap: only shells are unwrapped, not `python -c`, and only
-    # shutil.rmtree has a Python pattern. The permission layer (PR 3, part B)
-    # is what catches commands like this.
+    # shutil.rmtree has a Python pattern. The permission layer
+    # (tap.permissions) is what catches commands like this: python is not on
+    # its allowlist, so the user is asked first.
     pytest.param(
         'python -c "import os; os.remove(\'x\')"',
         id="python-os-remove",
@@ -242,7 +248,6 @@ def test_is_dangerous_allows(cmd: str) -> None:
 
 # ---------- blocklist patterns: invariants ----------
 
-
 @pytest.mark.parametrize(
     "pattern",
     [*_DANGEROUS_PATTERNS, _SHELL_RUNS_STRING],
@@ -259,3 +264,89 @@ def test_no_pattern_matches_empty_string(pattern: re.Pattern[str]) -> None:
     # search() returns None when nothing matches, a Match (even an empty one,
     # span=(0, 0)) when something does.
     assert pattern.search("") is None
+
+
+# ---------------------------------------------------------------------------
+# Child environment: no program lookup in the project directory (Windows)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Just test on Windows system.")
+def test_bash_ignores_program_in_project_dir_on_windows(monkeypatch, tmp_path) -> None:
+    """A `git.bat` in the project does not shadow the real git.
+
+    Counterexample before the fix: cmd.exe searches the current directory
+    before PATH, so `git --version` ran the fake git.bat. Needs git on PATH.
+
+    The variable is removed from the test's own environment first. Some
+    terminals and tools already set it, and the child would inherit it; then
+    this test would pass even if BashTool stopped adding it, and could no
+    longer catch that.
+    """
+    # raising=False: no error when the variable is not set to begin with.
+    # monkeypatch puts it back after the test.
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+
+    file = tmp_path / "git.bat"
+    file.write_text("@echo FAKE_GIT_RAN", encoding="utf-8")
+
+    result = BashTool(project_root=tmp_path).execute({"command": "git --version"})
+
+    # Check what the fake PRINTS ("FAKE_GIT_RAN"), not its source line
+    # ("@echo FAKE_GIT_RAN"), which never appears in the output.
+    assert "FAKE_GIT_RAN" not in result.output
+    # Positive check too: without it, the test would also pass on a machine
+    # where nothing named git runs at all.
+    assert "git version" in result.output
+
+
+def test_bash_passes_env_with_no_cwd_exe_search(monkeypatch, tmp_path) -> None:
+    """subprocess.run gets an env that keeps ours and adds the guard variable.
+
+    Runs on every OS, because it never starts a shell: a fake subprocess.run
+    only records its keyword arguments. It keeps the env= argument from being
+    lost if the subprocess call is ever rewritten (for example with Popen).
+    Each assert catches one wrong fix:
+    1. env missing          -> env= was not passed at all
+    2. variable missing     -> env was copied but the variable not added
+    3. not a superset       -> env={only the variable}, which drops PATH
+
+    The variable is removed from the test's own environment first: otherwise
+    a copy of an environment that already has it would pass assert 2 even if
+    BashTool never added it.
+    """
+    # raising=False: no error when the variable is not set to begin with.
+    # monkeypatch puts it back after the test.
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+
+    # A list outside fake_run: fake_run can append to it (mutating an outer
+    # object is allowed), while `calls = ...` inside would make a new local.
+    calls = []
+    def fake_run(*args, **kwargs):
+        calls.append(kwargs)
+        # Return a real CompletedProcess: BashTool reads stdout/returncode
+        # after the call, so returning None would crash before the asserts.
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=0,
+            stdout="",
+            stderr=""
+        )
+    # bash.py calls subprocess.run through the module, so replacing the
+    # module attribute is enough. monkeypatch restores it after the test.
+    monkeypatch.setattr("subprocess.run", fake_run)
+    # Any harmless command; it must not match the blocklist, or _run returns
+    # before reaching subprocess.run.
+    BashTool(project_root=tmp_path).execute({"command": "echo hello"})
+
+    # Called exactly once; otherwise calls[0] would fail with IndexError,
+    # which is the wrong reason to fail.
+    assert len(calls) == 1
+    # .get() instead of ["env"]: a missing key gives None and an
+    # AssertionError below, not a KeyError.
+    env = calls[0].get("env")
+    assert env is not None
+    # Windows checks only that the variable exists, so the value is not checked.
+    assert "NoDefaultCurrentDirectoryInExePath" in env
+    # env ⊇ os.environ: every (key, value) of ours is still there, unchanged.
+    # .get(k) so a missing key compares as None instead of raising KeyError.
+    assert all(env.get(k) == v for k, v in os.environ.items())

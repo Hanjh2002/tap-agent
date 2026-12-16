@@ -10,12 +10,16 @@
 - The blocklist is a basic safety net against mistakes, not a sandbox: there are
   endless ways to write the same action (python -c, base64, scripts, ...), and
   regexes cannot parse shell quoting.
+- The child process gets `NoDefaultCurrentDirectoryInExePath` in its
+  environment, so on Windows a bare program name (`git`) is looked up on PATH
+  only, never in the project directory. See `_run` for why.
 """
 
 from __future__ import annotations
 
 import subprocess
 import re
+import os
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -126,7 +130,11 @@ class BashTool(BaseTool):
         "Use for file listings (ls, find), searches (grep, rg), running scripts, "
         "checking versions, or any command-line task. Times out after 30 seconds by default. "
         "Common destructive commands (rm -r, sudo, format, git reset --hard, ...) are "
-        "blocked; do not try to work around a block, ask the user instead."
+        "blocked; do not try to work around a block, ask the user instead. "
+        "Apart from a few plain read-only commands, every command needs the "
+        "user's approval, asked in the terminal. You "
+        "do not see that prompt, only the result: a refusal says whether the user "
+        "declined or could not be asked."
     )
     args_model = BashArgs
 
@@ -147,6 +155,26 @@ class BashTool(BaseTool):
                 ok=False,
             )
 
+        # On Windows, cmd.exe looks for a bare program name in the current
+        # directory BEFORE PATH. The current directory here is the project,
+        # where the model can create files without asking. So after
+        # write("git.bat", ...), an allowlisted `git status` would run git.bat,
+        # not the real git. When this variable exists (any value), Windows skips
+        # the current directory and searches PATH only. An explicit path
+        # (`.\git.bat`) still runs, but its first token is not on the allowlist,
+        # so the permission layer asks first. POSIX shells never search the
+        # current directory, so there the variable is ignored and harmless.
+        #
+        # env= REPLACES the whole environment of the child, it does not add to
+        # it. So copy ours first: passing only this one variable would drop
+        # PATH, SYSTEMROOT, ... and almost no command could start. Copy, do not
+        # set it on os.environ, which would change tap's own process too.
+        #
+        # If this call is ever rewritten (for example with Popen), keep
+        # env=child_env. Guarded by test_bash_passes_env_with_no_cwd_exe_search.
+        child_env = os.environ.copy()
+        child_env["NoDefaultCurrentDirectoryInExePath"] = "1"
+
         try:
             proc = subprocess.run(
                 args.command,
@@ -161,6 +189,7 @@ class BashTool(BaseTool):
                 errors="replace",
                 timeout=args.timeout,
                 cwd=str(self._project_root),
+                env=child_env,
             )
         except subprocess.TimeoutExpired:
             return ToolResult(

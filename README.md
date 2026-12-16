@@ -4,7 +4,7 @@
 
 tap is a coding agent rebuilt from scratch to understand how these systems actually work under the hood. It's inspired by [tau](https://github.com/huggingface/tau), and deliberately kept small — a clear architecture and a real test suite matter more here than feature count.
 
-**Python 3.12+ · Gemini · 284 tests (no API key required to run them)**
+**Python 3.12+ · Gemini · 394 tests (no API key required to run them)**
 
 ## Features
 
@@ -17,7 +17,11 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 - **Configurable reply language** — force replies into a specific language (`vi`/`en`/`ja`/`ko`) or leave it on `auto` to mirror whatever language the user writes in.
 - **Persistent memory** — every session is written to JSONL as it happens (crash-safe, append-only) and can be listed, reviewed, or resumed later via slash commands.
 - **Two modes** — an interactive REPL with slash commands, and a pipe-friendly one-shot mode (`tap "prompt"`) for scripting.
-- **Basic safety and network resilience** — `read`/`write`/`edit` are confined to the project directory (plus configured skill roots for `read` only); `bash` starts in the project directory but is not confined to it. A regex blocklist rejects common destructive shell commands (`rm -r`, `sudo`, `format`, `git reset --hard`, …) when they appear in command position — a safety net against mistakes, not a sandbox. Transient Gemini API failures are retried with backoff.
+- **Permission layer for `bash`** — every shell command the model wants to run is sorted into one of three classes before anything runs:
+  - **block**: a regex blocklist of common destructive commands (`rm -r`, `sudo`, `format`, `git reset --hard`, …), matched in command position. Refused without asking.
+  - **allow**: a short list of plain read-only commands (`ls`, `dir`, `pwd`, `git status`, `git diff`, `git log`, `git show`) with no shell operators (`& | ; < > $` and backtick), no hidden characters, and no `--output`. Runs without asking.
+  - **ask**: everything else. In the REPL you see the full command and answer `y` or `N` (the default is no; Ctrl+C cancels the whole turn). In one-shot mode nobody may be there to answer, and stdin can be a pipe (`echo y | tap …`), so these commands are refused and reported on stderr. Either way the model is told which of the two happened (you declined, or no one could be asked), so it does not guess.
+- **Basic safety and network resilience** — `read`/`write`/`edit` are confined to the project directory (plus configured skill roots for `read` only); `bash` starts in the project directory but is not confined to it. On Windows, `bash` never runs a program from the project directory by its bare name, so a `git.bat` written there cannot stand in for the real `git`. This is a safety net against mistakes, not a sandbox: `write`/`edit` still create files without asking. Transient Gemini API failures are retried with backoff.
 
 ## Slash commands (REPL mode)
 
@@ -35,7 +39,8 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 ## Design notes
 
 - **`Agent` is a pure loop.** It never touches the SDK, the filesystem, or I/O — everything flows through the generator's `.send()`. That makes the entire control flow testable with a fake provider, offline.
-- **The tool hook point is isolated.** `AgentHarness` drives the Agent generator and calls a single `tool_executor` function; adding confirmation prompts, logging, or a sandbox means wrapping that one function, the core stays untouched.
+- **The tool hook point is isolated.** `AgentHarness` drives the Agent generator and calls a single `tool_executor` function; adding confirmation prompts, logging, or a sandbox means wrapping that one function, the core stays untouched. The permission layer ([permissions.py](src/tap/permissions.py)) is built exactly this way: it wraps the tool registry's executor, and each run mode passes its own `ask` policy (terminal prompt for the REPL, always-refuse for one-shot).
+- **Allowlist plus blocklist, and "ask" by default.** Neither dangerous nor safe commands can be listed in full. A blocklist that misses a dangerous command lets it run silently; an allowlist that misses a safe command only costs one extra question. So anything on neither list is asked about, and errors fall on the safe side.
 - **`update_plan` rewrites the whole plan on each call** rather than mutating individual steps, so the agent can re-plan mid-task naturally.
 - **Providers are a Protocol and tool arguments are validated with pydantic**, so a malformed response from the LLM produces a clean error instead of a crash.
 - **Path safety is centralized.** Every filesystem tool resolves paths through one helper that rejects anything outside the allowed roots — `write`/`edit` are locked to the project directory; `read` is additionally allowed inside configured skill roots, on the principle of least privilege. `bash` is the exception: it only *starts* in the project directory, since a shell command can reach any path.
