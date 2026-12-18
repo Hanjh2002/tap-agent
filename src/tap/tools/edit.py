@@ -15,12 +15,19 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from tap.tools._paths import PathOutsideProject, resolve_within_project
+from tap.tools._file_system import atomic_write
 from tap.tools.base import BaseTool, ToolResult
 
 
 class Edit(BaseModel):
-    old: str
-    new: str
+    old: str = Field(
+        ...,
+        description=(
+            "Exact text to replace, copied from the file including whitespace and "
+            "indentation. Must occur exactly once in the original file."
+        ),
+    )
+    new: str = Field(..., description="Text to put in place of old. Use an empty string to delete old.")
 
 
 class EditArgs(BaseModel):
@@ -72,6 +79,24 @@ def _restore_line_endings(text: str, ending: str) -> str:
     return text.replace("\n", "\r\n") if ending == "\r\n" else text
 
 
+def _count_occurrences(text: str, sub: str) -> int:
+    """Number of the start positions where sub occurs in text, overlaps included.
+    sub must be non-empty."""
+    count = 0
+    pos = 0
+
+    while True:
+        pos = text.find(sub, pos)
+        
+        if pos == -1:
+            break
+        
+        count += 1
+        pos += 1
+
+    return count
+
+
 def apply_edits(original: str, edits: list[Edit]) -> str:
     """Apply a list of exact-text replacements to the original content.
 
@@ -106,21 +131,37 @@ def apply_edits(original: str, edits: list[Edit]) -> str:
         # could silently produce the same content without any meaningful change.
         if edit.old == edit.new:
             raise EditError(index=i + 1, reason=EditError.NO_OPERATION,
-                            message=f"edit #{i + 1}: no operation")
+                            message=(
+                                f"edit #{i + 1}: old and new are identical; "
+                                "to create or rewrite a whole file, use write")
+            )
 
         # Empty old text is not valid for a string-replacement operation.
         if edit.old == "":
             raise EditError(index=i + 1, reason=EditError.EMPTY_OLD,
-                            message=f"edit #{i + 1}: empty old text")
+                            message=(
+                                f"edit #{i + 1}: empty old text; "
+                                "to create or rewrite a whole file, use write"
+                            )
+            )
 
         # A replacement is only valid when the target text exists exactly once.
         if count == 0:
             raise EditError(index=i + 1, reason=EditError.NOT_FOUND,
-                            message=f"edit #{i + 1}: old text not found")
+                            message=(
+                                f"edit #{i + 1}: old text not found; it must match "
+                                "the file exactly, including whitespace and indentation "
+                                "(read the file again to copy it)"
+                            )
+            )
 
         if count > 1:
             raise EditError(index=i + 1, reason=EditError.AMBIGUOUS,
-                            message=f"edit #{i + 1}: old text found {count} times")
+                            message=(
+                                f"edit #{i + 1}: old text found {count} times; "
+                                "include more surrounding lines to make it unique"
+                            )
+            )
 
         spans.append((start, end, edit.new))
 
@@ -131,7 +172,11 @@ def apply_edits(original: str, edits: list[Edit]) -> str:
             if spans[a][0] < spans[b][1] and spans[b][0] < spans[a][1]:
                 raise EditError(index=a + 1, other_index=b + 1,
                                 reason=EditError.OVERLAP,
-                                message=f"edits {a + 1} and {b + 1} overlap")
+                                message=(
+                                    f"edits {a + 1} and {b + 1} overlap; "
+                                    "merge them into a single edit"
+                                )
+                )
 
     # Sort by start position so the output can be rebuilt in a single left-to-right
     # pass over the original string (spans index into the original, not the result).
@@ -151,13 +196,15 @@ def apply_edits(original: str, edits: list[Edit]) -> str:
 class EditTool(BaseTool):
     name = "edit"
     description = (
-        "Edit a file inside the project directory by replacing an exact string with new text. "
-        "The old_text must appear EXACTLY ONCE in the file — "
-        "if it appears multiple times, include more surrounding context "
-        "(such as indentation or adjacent lines) to make it unique. "
-        "Use this to modify existing files without rewriting the whole thing. "
-        "For creating new files or full rewrites, use 'write' instead. "
-        "Fails if path resolves outside the project root."
+        "Edit an existing file inside the project directory by exact text replacement. "
+        "Pass a list of edits; each edit has `old` (text to find) and `new` (replacement). "
+        "Each `old` must appear EXACTLY ONCE in the file, matching whitespace and "
+        "indentation; if it appears more than once, include surrounding lines to make "
+        "it unique. All edits are located in the original file, not applied one after "
+        "another, and must not overlap. If any edit fails, none are applied and the "
+        "file is unchanged. To create a new file or rewrite a whole file, use 'write' "
+        "instead. Fails if path resolves outside the project root."
+
     )
     args_model = EditArgs
 
@@ -171,7 +218,9 @@ class EditTool(BaseTool):
             return ToolResult(output=str(e), ok=False)
 
         if not path.exists():
-            return ToolResult(output=f"File not found: {args.path}", ok=False)
+            return ToolResult(
+                output=f"File not found: {args.path}. To create a new file, use write.", 
+                ok=False)
         if path.is_dir():
             return ToolResult(output=f"Path is a directory: {args.path}", ok=False)
 
@@ -195,15 +244,43 @@ class EditTool(BaseTool):
         try:
             new_content = apply_edits(normalized, norm_edits)
         except EditError as e:
-            return ToolResult(output=e.message, ok=False)
+            return ToolResult(
+                output=f"{e.message}. No edits were applied; {args.path} was not changed.", 
+                ok=False
+            )
 
         final = bom + _restore_line_endings(new_content, ending)
 
         try:
-            with path.open("w", encoding="utf-8", newline="") as f:
-                f.write(final)
+            atomic_write(path, final)
         except PermissionError:
-            return ToolResult(output=f"Permission denied writing {args.path}", ok=False)
+            return ToolResult(
+                output=(
+                    f"Permission denied writing {args.path}. The file was not changed. "
+                    "It may be read-only or open in another program; ask the user "
+                    "instead of retrying."
+                ),
+                ok=False
+            )
 
+        except UnicodeEncodeError as e:
+            return ToolResult(
+                output=(
+                    f"Cannot write {args.path}: the content contains characters that "
+                    f"UTF-8 cannot encode ({e.reason}: {e.object[e.start:e.end]!r}). "
+                    "The file was not changed. Remove or replace these characters, "
+                    "e.g. a lone surrogate from a broken \\u escape."
+                ),
+                ok=False
+            )
+        except OSError as e:
+            return ToolResult(
+                output=(
+                    f"Failed to write {args.path}: {type(e).__name__}: {e}. "
+                    "The file was not change."
+                ),
+                ok=False,
+            )
+        
         n = len(args.edits)
         return ToolResult(output=f"Edited {args.path} ({n} replacement{'s' if n != 1 else ''})")

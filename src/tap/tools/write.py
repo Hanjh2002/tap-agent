@@ -13,6 +13,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from tap.tools._paths import PathOutsideProject, resolve_within_project
+from tap.tools._file_system import atomic_write
 from tap.tools.base import BaseTool, ToolResult
 
 
@@ -50,12 +51,32 @@ class WriteTool(BaseTool):
 
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(args.content, encoding="utf-8")
+            atomic_write(path, args.content)
         except PermissionError:
-            return ToolResult(output=f"Permission denied: {args.path}", ok=False)
+            return ToolResult(
+                output=(
+                    f"Permission denied writing {args.path}. The file was not changed. "
+                    "It may be read-only or open in another program; ask the user "
+                    "instead of retrying."
+                ),
+                ok=False
+            )
+        except UnicodeEncodeError as e:
+            return ToolResult(
+                output=(
+                    f"Cannot write {args.path}: the content contains characters that "
+                    f"UTF-8 cannot encode ({e.reason}: {e.object[e.start:e.end]!r}). "
+                    "The file was not changed. Remove or replace these characters, "
+                    "e.g. a lone surrogate from a broken \\u escape."
+                ),
+                ok=False
+            )
         except OSError as e:
             return ToolResult(
-                output=f"Failed to write {args.path}: {type(e).__name__}: {e}",
+                output=(
+                    f"Failed to write {args.path}: {type(e).__name__}: {e}. "
+                    "The file was not changed."
+                ),
                 ok=False,
             )
 

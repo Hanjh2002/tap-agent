@@ -1,12 +1,25 @@
-"""Test EditTool."""
+"""Test EditTool and apply_edits.
+
+Invariant: what the model believes happened to the file is what actually
+happened. An edit either applies at exactly one place in the original text, or
+the whole call fails with a reason the model can act on, and the file is left
+byte-for-byte unchanged.
+
+Layout: EditTool.execute (file handling), the input schema and description the
+model sees, line-ending/BOM preservation, then apply_edits (the pure matching
+logic, tested without touching the disk).
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
+import itertools
 
 import pytest
-from tap.tools.edit import Edit, EditTool, EditArgs, EditError, apply_edits
+from tap.tools.edit import Edit, EditTool, EditError, apply_edits, _count_occurrences
 
+
+# ---------- EditTool.execute ----------
 
 def test_edit_replaces_unique_text(tmp_path: Path) -> None:
     file = tmp_path / "test.py"
@@ -36,6 +49,8 @@ def test_edit_fails_when_text_not_found(tmp_path: Path) -> None:
 
 
 def test_edit_fails_when_text_appears_multiple_times(tmp_path: Path) -> None:
+    """An ambiguous edit is refused rather than applied to an arbitrary match;
+    the message gives the count so the model can add context to `old`."""
     file = tmp_path / "test.py"
     file.write_text("x = 1\ny = 1\nz = 1\n")
 
@@ -81,6 +96,8 @@ def test_edit_denies_path_traversal(tmp_path: Path) -> None:
 
 
 def test_edit_preserves_unique_context(tmp_path: Path) -> None:
+    """Only the matched span changes: "y = 1" also contains "= 1" but is not
+    part of the match "x = 1", so it stays as is."""
     file = tmp_path / "test.py"
     file.write_text("x = 1\ny = 1\n")
 
@@ -100,6 +117,8 @@ def test_edit_missing_args_fails(tmp_path: Path) -> None:
     assert "invalid arguments" in result.output.lower()
 
 
+# ---------- what the model sees: input_schema and description ----------
+
 def test_edit_input_schema(tmp_path: Path) -> None:
     schema = EditTool(project_root=tmp_path).input_schema
 
@@ -109,7 +128,38 @@ def test_edit_input_schema(tmp_path: Path) -> None:
     assert set(schema["required"]) == {"path", "edits"}
 
 
+def test_edit_schema_fields_have_descriptions(tmp_path: Path) -> None:
+    """`old` and `new` carry a non-blank description in the JSON schema.
+
+    The schema is the only documentation the model gets for each field. Nested
+    models are emitted under "$defs", so Edit's fields live there, not under
+    the top-level "properties".
+    """
+    schema = EditTool(project_root=tmp_path).input_schema
+
+    props = schema["$defs"]["Edit"]["properties"]
+
+    # .get(..., "") makes a missing description fail at the assert below
+    # instead of crashing with KeyError.
+    assert props["old"].get("description", "").strip() != ""
+    assert props["new"].get("description", "").strip() != ""
+
+
+def test_edit_description_mentions_no_unknown_fields() -> None:
+    """The tool description must not name fields the schema does not have.
+
+    The model follows the description; if it says `old_text` while the schema
+    expects edits[].old, the model sends arguments that fail validation.
+    """
+    assert "old_text" not in EditTool.description
+
+
+# ---------- line endings and BOM ----------
+
 def test_edit_preserves_crlf(tmp_path: Path) -> None:
+    """The model writes `old`/`new` with "\\n". Matching happens on text
+    normalized to LF, then the file's own line ending ("\\r\\n" here) is put
+    back, so the rest of the file is not rewritten."""
     file = tmp_path / "crlf.py"
     file.write_bytes(b"def foo():\r\n    return 1\r\n")
 
@@ -123,6 +173,8 @@ def test_edit_preserves_crlf(tmp_path: Path) -> None:
 
 
 def test_edit_preserves_bom(tmp_path: Path) -> None:
+    """A UTF-8 byte order mark (EF BB BF) at the start of the file survives the
+    edit; it is stripped before matching and written back afterwards."""
     file = tmp_path / "bom.txt"
     file.write_bytes(b"\xef\xbb\xbfhello world")
 
@@ -135,7 +187,10 @@ def test_edit_preserves_bom(tmp_path: Path) -> None:
     assert file.read_bytes() == b"\xef\xbb\xbfhello there"
 
 
+# ---------- apply_edits (pure function, no disk) ----------
+
 def write_file(root: Path, name: str, content: str) -> Path:
+    """Create root/name with the given UTF-8 content and return its path."""
     path = root / name
     path.write_text(content, encoding="utf-8")
     return path
@@ -147,12 +202,42 @@ def test_single_edit_replaces_once() -> None:
         [Edit(old="world", new="there")],
     ) == "hello there"
 
-def test_old_matching_twice_raises_ambiguous():
+
+def test_old_matching_twice_raises_ambiguous() -> None:
     with pytest.raises(EditError) as exc:
         apply_edits("a a a", 
                     [Edit(old="a", new="b")])
     assert exc.value.reason == "ambiguous"
     assert exc.value.index == 1
+
+
+@pytest.mark.parametrize("original, old", [
+    # "aa" starts at index 0 and 1; str.count sees only 1 (non-overlapping).
+    pytest.param("aaa", "aa", id="overlap_for_two_positions"),
+    # Starts at 0, 1, 2; str.count sees 2, which is already > 1. Kept so that
+    # counting overlapping matches keeps reporting this case as ambiguous.
+    pytest.param("aaaa", "aa", id="overlap_for_three_positions"),
+    # A realistic form of the same case: two consecutive blank lines in code.
+    pytest.param("a\n\n\nb", "\n\n", id="blank_lines"),
+])
+def test_apply_edits_overlapping_matches_raise_ambiguous(original, old) -> None:
+    """A match is ambiguous when `old` occurs at more than one start position,
+    counting occurrences that overlap each other."""
+    with pytest.raises(EditError) as exc:
+        apply_edits(original, [Edit(old=old, new="Z")])
+
+    assert exc.value.reason == "ambiguous"
+    assert exc.value.index == 1 
+
+
+def test_apply_edits_ambiguous_message_counts_overlapping_matches() -> None:
+    """The count in the message is the number of start positions (0, 1, 2),
+    not the non-overlapping count from str.count (2)."""
+    with pytest.raises(EditError) as exc:
+        apply_edits("aaaa", [Edit(old="aa", new="Z")])
+
+    assert "3 times" in exc.value.message
+
 
 def test_old_absent_raises_not_found():
     with pytest.raises(EditError) as exc:
@@ -161,6 +246,7 @@ def test_old_absent_raises_not_found():
     assert exc.value.reason == "not_found"
     assert exc.value.index == 1
 
+
 def test_empty_old_raises_empty():
     with pytest.raises(EditError) as exc:
         apply_edits("hello",
@@ -168,7 +254,10 @@ def test_empty_old_raises_empty():
     assert exc.value.reason == "empty_old"
     assert exc.value.index == 1
 
+
 def test_old_equal_new_raises_no_operation():
+    """old == new is rejected before searching: "hi" is not even in "hello",
+    yet the reason is no_operation, not not_found."""
     with pytest.raises(EditError) as exc:
         apply_edits("hello",
                     [Edit(old="hi", new="hi")]
@@ -177,7 +266,10 @@ def test_old_equal_new_raises_no_operation():
     assert exc.value.reason == "no_operation" 
     assert exc.value.index == 1
 
+
 def test_overlapping_edits_raise_with_both_indices():
+    """Edit "abc" covers [0, 3) and edit "cde" covers [2, 5); they share "c",
+    so the result would depend on order. The error names both edits."""
     with pytest.raises(EditError) as exc:
         apply_edits("abcdef",
                     [Edit(old="abc", new="X"), Edit(old="cde", new="Y")]
@@ -185,7 +277,10 @@ def test_overlapping_edits_raise_with_both_indices():
     assert exc.value.reason == "overlap"
     assert {exc.value.index, exc.value.other_index} == {1, 2}
 
+
 def test_adjacent_is_not_overlap():
+    """Spans are half-open: "abc" is [0, 3) and "def" is [3, 6). Touching at
+    index 3 is not overlapping, in either order."""
     assert apply_edits(
         "abcdef",
         [Edit(old="abc", new="X"), Edit(old="def", new="Y")]
@@ -196,24 +291,35 @@ def test_adjacent_is_not_overlap():
         [Edit(old="def", new="Y"), Edit(old="abc", new="X")]
         ) == "XY"
 
-def test_output_independent_of_edit_order():
-    assert apply_edits(
-        "abcdef",
-        [Edit(old="abc", new="X"), Edit(old="def", new="Y")]
-        ) == "XY"
 
-    assert apply_edits(
-        "abcdef",
-        [Edit(old="def", new="Y"), Edit(old="abc", new="X")]
-        ) == "XY"
+def test_apply_edits_output_invariant_under_permutation() -> None:
+    """Edits are a set, not a sequence: permuting the list gives the same
+    output, even when replacements change the text length."""
+    original = "one two three"
+    edits = [
+        Edit(old="one", new="1"),         # shorter: 3 -> 1
+        Edit(old="two", new="22222"),     # longer:  3 -> 5
+        Edit(old="three", new="33"),      # shorter: 5 -> 2
+    ]
+    expected = "1 22222 33"
+
+    for order in itertools.permutations(edits):
+        assert apply_edits(original, list(order)) == expected, f"order={order}"
+
 
 def test_edits_resolved_against_original_not_intermediate():
+    """Every `old` is located in the original text. Edit 2 finds the single "b"
+    of "a b", not the "b" that edit 1 produces; applied in sequence, edit 2
+    would see "b b" and be ambiguous."""
     assert apply_edits("a b",
                        [Edit(old="a", new="b"),
                             Edit(old="b", new="c")]
                        ) == "b c"
 
+
 def test_atomic_third_edit_fails_leaves_file_untouched(tmp_path):
+    """All or nothing: edits 1 and 2 are valid, edit 3 is not found, so none of
+    them is written. The message names the failing edit (3)."""
     path = write_file(tmp_path, 
                       "f.txt",
                       "abcdefghi")   
@@ -231,7 +337,9 @@ def test_atomic_third_edit_fails_leaves_file_untouched(tmp_path):
     assert after == before
     assert result.ok is False
     assert "not found" in result.output.lower()
+    assert "no edits were applied" in result.output.lower()
     assert "3" in result.output
+
 
 def test_multiple_valid_edits_all_applied(tmp_path: Path) -> None:
     path = write_file(tmp_path, "f.txt", "abcdefghi")
@@ -244,8 +352,10 @@ def test_multiple_valid_edits_all_applied(tmp_path: Path) -> None:
     assert result.ok is True
     assert path.read_text() == "XYghi"
 
+
 def test_apply_edits_prints_nothing_to_stdout(capsys) -> None:
-    """apply_edits should not print anything to stdout (to avoid debug logs)."""
+    """apply_edits prints nothing; a leftover debug print would mix into the
+    REPL output the user sees."""
     out = apply_edits(
         "alpha\nbeta\n", 
         [Edit(old="alpha", new="A"), Edit(old="beta", new="B")])
@@ -253,3 +363,10 @@ def test_apply_edits_prints_nothing_to_stdout(capsys) -> None:
     assert out == "A\nB\n"
     captured = capsys.readouterr()
     assert captured.out == "", f"apply_edits should not print to stdout: {captured.out!r}"
+
+
+def test_count_occurrences_counts_overlapping_positions() -> None:
+    assert _count_occurrences("aaa", "aa") == 2
+    assert _count_occurrences("aaaa", "aa") == 3
+    assert _count_occurrences("banana", "ana") == 2
+    assert _count_occurrences("abc", "x") == 0
