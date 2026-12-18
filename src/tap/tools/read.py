@@ -48,6 +48,7 @@ class Selection(BaseModel):
     remaining: int
     requested_offset: int
     file_len: int
+    line_len: int
     shown_chars: int
 
 
@@ -64,7 +65,7 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
             remaining=0,
             requested_offset=offset,
             file_len=0,
-            shown_chars = 0,
+            shown_chars=0,
         )
 
     start = offset - 1
@@ -76,7 +77,7 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
             remaining=0,
             requested_offset=offset,
             file_len=total,
-            shown_chars = 0,
+            shown_chars=0,
         )
 
     end = min(start + limit, total)
@@ -100,7 +101,9 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
             remaining=total - next_offset + 1,
             requested_offset=offset,
             file_len=total,
-            shown_chars = max_chars,
+            line_len=len(candidate[0]),
+            shown_chars=max_chars,
+            
         )
 
     # This loop only counts n_taken. It does not return or build Selection;
@@ -154,10 +157,15 @@ def _render(selection: Selection, path) -> str:
         return body_text
 
     elif selection.state == OVERSIZE:
+        hint = ""
+        if ...:         
+            hint = f"; continue with offset={...}"
         return (
             body_text +
-            f"\n\n[truncated — {path} has {selection.file_len} chars, showing first {selection.shown_chars} ]"
+            f"\n\n[truncated — line {...} of {path} has {...} chars, "
+            f"showing first {...}{hint}]"
         )
+
 
     else:
         raise ValueError(f"unknown state {selection.state}")
