@@ -1,10 +1,14 @@
-"""Read tool — read a UTF-8 text file.
+"""Read tool — read a UTF-8 text file, one line range at a time.
 
-v1: adds path safety via resolve_within_project.
-v2: also takes extra_read_roots (the skills directories). read may read within
-    project_root OR these directories. write/edit/bash are NOT widened —
-    least privilege: the model can read skills but can't write/run outside the project.
-v5: adds offset and limit for reading selected line ranges.
+- Paths are resolved inside project_root or one of extra_read_roots (the skills
+  directories). Only read is widened this way; write, edit and bash stay inside
+  the project (least privilege: the model can read skills but not change them).
+- offset (1-indexed) and limit select a line range; output is also capped at
+  MAX_CHARS and always cut on a whole line.
+- A line longer than MAX_CHARS on its own is shown truncated, so reading always
+  moves forward.
+- Whenever output stops before the end of the file, a trailing [...] hint gives
+  the offset of the next unread line.
 """
 
 from __future__ import annotations
@@ -38,8 +42,9 @@ COMPLETE = "complete"
 
 
 # Not every field is meaningful in every state. For example, next_offset and
-# remaining are meaningless for EMPTY/PAST_END; _render only reads fields that
-# are valid for the selected state.
+# remaining are meaningless for EMPTY/PAST_END, and line_len is set only for
+# OVERSIZE (0 elsewhere); _render only reads fields that are valid for the
+# selected state.
 class Selection(BaseModel):
     """A selection of content from a file."""
     body: list[str]
@@ -47,7 +52,10 @@ class Selection(BaseModel):
     next_offset: int
     remaining: int
     requested_offset: int
-    file_len: int
+    file_len: int        # number of lines in the file, not chars
+    # Length in chars of the truncated line before it was cut. _render cannot
+    # recover it from body, which holds only the first max_chars of the line.
+    line_len: int
     shown_chars: int
 
 
@@ -64,7 +72,8 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
             remaining=0,
             requested_offset=offset,
             file_len=0,
-            shown_chars = 0,
+            line_len=0,
+            shown_chars=0,
         )
 
     start = offset - 1
@@ -76,7 +85,8 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
             remaining=0,
             requested_offset=offset,
             file_len=total,
-            shown_chars = 0,
+            line_len=0,
+            shown_chars=0,
         )
 
     end = min(start + limit, total)
@@ -100,7 +110,8 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
             remaining=total - next_offset + 1,
             requested_offset=offset,
             file_len=total,
-            shown_chars = max_chars,
+            line_len=len(candidate[0]),
+            shown_chars=max_chars,
         )
 
     # This loop only counts n_taken. It does not return or build Selection;
@@ -126,6 +137,7 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
         remaining=remaining,
         requested_offset=offset,
         file_len=total,
+        line_len=0,
         shown_chars=max_chars,
     )
 
@@ -154,9 +166,19 @@ def _render(selection: Selection, path) -> str:
         return body_text
 
     elif selection.state == OVERSIZE:
+        # OVERSIZE shows exactly one line: the requested one. So the truncated
+        # line is requested_offset, and reading resumes at next_offset, the line
+        # after it. Pointing back at requested_offset would make the model read
+        # the same line forever.
+        # The offset hint is given only if that next line exists (same test as
+        # MORE vs COMPLETE); for the last line there is nothing left to read.
+        hint = ""
+        if selection.next_offset <= selection.file_len:
+            hint = f"; continue with offset={selection.next_offset}"
         return (
             body_text +
-            f"\n\n[truncated — {path} has {selection.file_len} chars, showing first {selection.shown_chars} ]"
+            f"\n\n[truncated — line {selection.requested_offset} of {path} has {selection.line_len} chars, "
+            f"showing first {selection.shown_chars}{hint}]"
         )
 
     else:

@@ -22,4 +22,3 @@ uv.lock.local
 # not important
 .tap-sessions
 cnn.py
-check.py
