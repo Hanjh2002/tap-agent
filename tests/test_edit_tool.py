@@ -205,7 +205,7 @@ def test_single_edit_replaces_once() -> None:
 
 def test_old_matching_twice_raises_ambiguous() -> None:
     with pytest.raises(EditError) as exc:
-        apply_edits("a a a", 
+        apply_edits("a a a",
                     [Edit(old="a", new="b")])
     assert exc.value.reason == "ambiguous"
     assert exc.value.index == 1
@@ -227,7 +227,7 @@ def test_apply_edits_overlapping_matches_raise_ambiguous(original, old) -> None:
         apply_edits(original, [Edit(old=old, new="Z")])
 
     assert exc.value.reason == "ambiguous"
-    assert exc.value.index == 1 
+    assert exc.value.index == 1
 
 
 def test_apply_edits_ambiguous_message_counts_overlapping_matches() -> None:
@@ -255,6 +255,17 @@ def test_empty_old_raises_empty():
     assert exc.value.index == 1
 
 
+def test_empty_old_and_new_raises_empty_old() -> None:
+    """old="" and new="" break two rules at once; empty_old is reported.
+    An empty old is invalid on its own, whatever new is, while no_operation is
+    about the pair (old, new) and only makes sense once old is a valid target."""
+    with pytest.raises(EditError) as exc:
+        apply_edits("hello world",
+                    [Edit(old="", new="")])
+
+    assert exc.value.reason == "empty_old"
+
+
 def test_old_equal_new_raises_no_operation():
     """old == new is rejected before searching: "hi" is not even in "hello",
     yet the reason is no_operation, not not_found."""
@@ -263,7 +274,7 @@ def test_old_equal_new_raises_no_operation():
                     [Edit(old="hi", new="hi")]
                     )
 
-    assert exc.value.reason == "no_operation" 
+    assert exc.value.reason == "no_operation"
     assert exc.value.index == 1
 
 
@@ -287,7 +298,7 @@ def test_adjacent_is_not_overlap():
         ) == "XY"
 
     assert apply_edits(
-        "abcdef", 
+        "abcdef",
         [Edit(old="def", new="Y"), Edit(old="abc", new="X")]
         ) == "XY"
 
@@ -320,9 +331,9 @@ def test_edits_resolved_against_original_not_intermediate():
 def test_atomic_third_edit_fails_leaves_file_untouched(tmp_path):
     """All or nothing: edits 1 and 2 are valid, edit 3 is not found, so none of
     them is written. The message names the failing edit (3)."""
-    path = write_file(tmp_path, 
+    path = write_file(tmp_path,
                       "f.txt",
-                      "abcdefghi")   
+                      "abcdefghi")
     before = path.read_bytes()
 
     tool = EditTool(project_root=tmp_path)
@@ -357,16 +368,26 @@ def test_apply_edits_prints_nothing_to_stdout(capsys) -> None:
     """apply_edits prints nothing; a leftover debug print would mix into the
     REPL output the user sees."""
     out = apply_edits(
-        "alpha\nbeta\n", 
+        "alpha\nbeta\n",
         [Edit(old="alpha", new="A"), Edit(old="beta", new="B")])
-    
+
     assert out == "A\nB\n"
     captured = capsys.readouterr()
     assert captured.out == "", f"apply_edits should not print to stdout: {captured.out!r}"
 
 
 def test_count_occurrences_counts_overlapping_positions() -> None:
+    """Counts start positions, overlaps included, where str.count would not:
+    "aaa"/"aa" is 2 (str.count: 1), "aaaa"/"aa" is 3 (str.count: 2), and
+    "banana"/"ana" is 2 (str.count: 1). "abc"/"x" checks the zero case."""
     assert _count_occurrences("aaa", "aa") == 2
     assert _count_occurrences("aaaa", "aa") == 3
     assert _count_occurrences("banana", "ana") == 2
     assert _count_occurrences("abc", "x") == 0
+
+
+def test_count_occurrences_rejects_empty_sub() -> None:
+    """Without the guard the function returns len(text) + 1 instead of failing;
+    callers must check for an empty old before counting."""
+    with pytest.raises(ValueError):
+        _count_occurrences("ab", "")

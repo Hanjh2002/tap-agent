@@ -1,11 +1,15 @@
-"""Edit tool — edits a file by exact string replacement.
+"""Edit tool — edit a file by exact string replacement.
 
-v2: adds path safety via resolve_within_project.
-
-Pattern:
-- old_text must appear EXACTLY ONCE in the file
-- Fails if not found, or if found multiple times
-- Forces the LLM to pick an old_text with enough context to be unique
+- The path must resolve inside project_root.
+- Each edit is a pair (old, new). old must be non-empty, differ from new, and
+  occur at EXACTLY ONE start position in the file, overlapping matches
+  included ("aa" in "aaa" occurs twice). This forces the model to pick an old
+  with enough context to be unique.
+- All edits are located in the original text, not applied one after another,
+  and must not overlap each other.
+- All or nothing: if any edit fails, nothing is written. The file keeps its
+  BOM and line endings (LF or CRLF), and is written atomically, so a failed
+  write leaves the old content intact.
 """
 
 from __future__ import annotations
@@ -81,17 +85,23 @@ def _restore_line_endings(text: str, ending: str) -> str:
 
 def _count_occurrences(text: str, sub: str) -> int:
     """Number of the start positions where sub occurs in text, overlaps included.
-    sub must be non-empty."""
+    Raises ValueError if sub is empty: an empty string "matches" at every position
+    (len(text) + 1 of them), which is not a meaningful count."""
+    if not sub:
+        raise ValueError("sub must be non-empty")
+
     count = 0
     pos = 0
 
     while True:
         pos = text.find(sub, pos)
-        
+
         if pos == -1:
             break
-        
+
         count += 1
+        # Step one char, not len(sub), so a match that starts inside the
+        # previous one is still found. str.count steps len(sub) and misses it.
         pos += 1
 
     return count
@@ -122,10 +132,18 @@ def apply_edits(original: str, edits: list[Edit]) -> str:
     spans = []
 
     for i, edit in enumerate(edits):
-        # Count how many times the match appears; an exact match must be unique.
-        count = original.count(edit.old)
-        start = original.find(edit.old)
-        end = start + len(edit.old)
+        # Order of checks: fields on their own first (empty old), then the pair
+        # (old == new), then the search in the file. So old="", new="" reports
+        # empty_old, and _count_occurrences is never called with an empty sub.
+
+        # Empty old text is not valid for a string-replacement operation.
+        if edit.old == "":
+            raise EditError(index=i + 1, reason=EditError.EMPTY_OLD,
+                            message=(
+                                f"edit #{i + 1}: empty old text; "
+                                "to create or rewrite a whole file, use write"
+                            )
+            )
 
         # A no-op edit is rejected because it would otherwise be confusing and
         # could silently produce the same content without any meaningful change.
@@ -136,14 +154,12 @@ def apply_edits(original: str, edits: list[Edit]) -> str:
                                 "to create or rewrite a whole file, use write")
             )
 
-        # Empty old text is not valid for a string-replacement operation.
-        if edit.old == "":
-            raise EditError(index=i + 1, reason=EditError.EMPTY_OLD,
-                            message=(
-                                f"edit #{i + 1}: empty old text; "
-                                "to create or rewrite a whole file, use write"
-                            )
-            )
+        # Count start positions, overlapping matches included. str.count skips
+        # overlaps, so "aa" in "aaa" would count once and the edit would be
+        # applied although it could mean "Za" or "aZ".
+        count = _count_occurrences(original, edit.old)
+        start = original.find(edit.old)
+        end = start + len(edit.old)
 
         # A replacement is only valid when the target text exists exactly once.
         if count == 0:
@@ -204,7 +220,6 @@ class EditTool(BaseTool):
         "another, and must not overlap. If any edit fails, none are applied and the "
         "file is unchanged. To create a new file or rewrite a whole file, use 'write' "
         "instead. Fails if path resolves outside the project root."
-
     )
     args_model = EditArgs
 
@@ -219,7 +234,7 @@ class EditTool(BaseTool):
 
         if not path.exists():
             return ToolResult(
-                output=f"File not found: {args.path}. To create a new file, use write.", 
+                output=f"File not found: {args.path}. To create a new file, use write.",
                 ok=False)
         if path.is_dir():
             return ToolResult(output=f"Path is a directory: {args.path}", ok=False)
@@ -245,12 +260,14 @@ class EditTool(BaseTool):
             new_content = apply_edits(normalized, norm_edits)
         except EditError as e:
             return ToolResult(
-                output=f"{e.message}. No edits were applied; {args.path} was not changed.", 
+                output=f"{e.message}. No edits were applied; {args.path} was not changed.",
                 ok=False
             )
 
         final = bom + _restore_line_endings(new_content, ending)
 
+        # atomic_write writes a temp file and swaps it in, so on any error below
+        # the file on disk is still the old version, never a half-written one.
         try:
             atomic_write(path, final)
         except PermissionError:
@@ -277,10 +294,10 @@ class EditTool(BaseTool):
             return ToolResult(
                 output=(
                     f"Failed to write {args.path}: {type(e).__name__}: {e}. "
-                    "The file was not change."
+                    "The file was not changed."
                 ),
                 ok=False,
             )
-        
+
         n = len(args.edits)
         return ToolResult(output=f"Edited {args.path} ({n} replacement{'s' if n != 1 else ''})")

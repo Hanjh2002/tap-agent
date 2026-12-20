@@ -11,8 +11,8 @@
 | 0 | `chore/add-claude-md` | Chuẩn bị | 0.5h | ☑ |
 | 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ☑ |
 | 2 | `fix/bash-process-tree` | #2 | 6–10h | ☐ |
-| 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ◐ |
-| 4 | `fix/read-edit-edges` | #3, #5, E, F | 4–6h | ☐ |
+| 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ☑ |
+| 4 | `fix/read-edit-edges` | #3, #5, E, F | 4–6h | ◐ |
 | 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h | ☐ |
 | 6 | `fix/session-cli` | #6, #8 | 3–4h | ☐ |
 | 7 | `chore/prompt-env-and-cleanup` | D, H | 2–3h | ☐ |
@@ -131,7 +131,7 @@ Test: 236 → 284 (phần A) → **394** (phần B; 3 xfail có chủ đích). T
 
 **Còn lại trước khi merge:**
 - [x] Thử tay REPL và one-shot với Gemini thật
-- [ ] Commit, mở PR, merge
+- [x] Commit, mở PR, merge (PR #8)
 
 **Giới hạn đã biết** (chuyển sang danh sách nâng cấp): `write`/`edit` vẫn ghi file không hỏi; `git diff --no-index` đọc được file ngoài project; `.git/config` có thể khiến `git diff`/`git log` chạy chương trình; one-shot vẫn trả exit code 0 khi có lệnh bị từ chối.
 
@@ -143,31 +143,53 @@ Test: 236 → 284 (phần A) → **394** (phần B; 3 xfail có chủ đích). T
 - **Nơi xảy ra:** [`tools/read.py:159`](../src/tap/tools/read.py#L159).
 - **Bằng chứng:** in ra `has 2 chars`, nhưng 2 là số **dòng** (`file_len`). Thông báo cũng không có `offset=` nên model không biết đọc tiếp từ đâu.
 - **Gợi ý:** làm theo định dạng của nhánh `MORE`; nếu dòng bị cắt là dòng cuối thì bỏ phần offset.
-- [ ] Test → sửa
+- [x] Test → sửa
 - **Ghi chú đã học được:**
+  - `_render` chỉ nhận `Selection`. Phép cắt `candidate[0][:max_chars]` làm **mất** độ dài gốc, nên `_select_lines` phải ghi nó vào trường mới `line_len` ngay lúc còn cầm dòng chưa cắt.
+  - Thêm một trường bắt buộc vào model Pydantic thì **mọi** chỗ tạo object đều phải truyền nó: 16 test `read` và 1 test `skills2` đỏ vì `ValidationError`, không phải vì logic sai. Đoán trước số test còn đỏ (3) rồi mới chạy.
+  - `...` là object `Ellipsis`, không phải chỗ trống: `f"{...}"` in ra `"Ellipsis"`, `if ...:` luôn đúng (truthy).
+  - `requested_offset` là "dòng này" (dòng bị cắt), `next_offset` là "dòng sau". Trỏ hint về `requested_offset` thì model đọc lại mãi một dòng.
+  - In `body` (danh sách dòng) vào thông báo làm output phình gấp đôi: test cũ `test_read_truncates_long_file` bắt được, 3 test mới thì không (fixture quá nhỏ). Luôn chạy cả file.
+  - Fixture mà `file_len` trùng số dòng bị cắt sẽ che lỗi đặt nhầm trường. Ca test tốt là ca mà các đáp án sai cho kết quả **khác** đáp án đúng.
 
 ### #5 — `apply_edits` bỏ sót các lần khớp chồng lên nhau
 - **Bất biến:** *`old` khớp tại đúng một vị trí.*
 - **Nơi xảy ra:** [`tools/edit.py:315`](../src/tap/tools/edit.py#L315); `str.count` chỉ đếm các lần khớp **không chồng nhau**.
 - **Bằng chứng:** `"aa"` trong `"aaa"` có hai vị trí (0 và 1), nhưng `count` trả về 1, nên edit được áp dụng thay vì báo mơ hồ.
 - **Gợi ý:** gọi `find` lần thứ hai, bắt đầu từ `first + 1`.
-- [ ] Test → sửa
+- [x] Test → sửa (helper `_count_occurrences` đếm theo vị trí bắt đầu, thay cho `str.count`)
 - **Ghi chú đã học được:**
+  - "Số lần xuất hiện" có hai định nghĩa: không chồng nhau (`str.count`, nhảy `len(sub)`) và theo vị trí bắt đầu (nhảy 1). Bất biến "đúng một vị trí" cần định nghĩa thứ hai. Cùng một lỗi biểu hiện hai mức: `"aaa"` sai hành vi, `"aaaa"` đúng hành vi nhưng sai thông tin ("2 times" thay vì 3).
+  - `"ab".find("", pos)` trả về `pos` với mọi `pos ≤ 2`, và `-1` khi `pos > 2`, nên vòng lặp **có dừng** và trả về `len + 1`. Lý do để raise với `sub` rỗng không phải "tránh vòng lặp vô hạn" mà là "không trả về con số vô nghĩa một cách lặng lẽ". Kết luận đúng, lý do vẫn phải chịu được phản ví dụ.
+  - Thứ tự kiểm: từng trường riêng lẻ trước (`old` rỗng), quan hệ giữa các trường sau (`old == new`), tìm trong file cuối cùng. Nhờ vậy tiền điều kiện của helper được bảo đảm bởi thứ tự code, không chỉ bởi docstring.
+  - Đổi câu chữ thông báo mà test chỉ kiểm `reason` thì test không đỏ: muốn khoá câu chữ thì phải thêm assert trước.
 
 ### E — Mô tả tool `edit` lệch với schema
 - **Nơi xảy ra:** [`tools/edit.py:155`](../src/tap/tools/edit.py#L155) nói `old_text`, trong khi schema là `edits[].old`/`edits[].new`, và class `Edit` không có `Field(description=...)`.
 - **Khái niệm:** model chỉ "nhìn thấy" mô tả và JSON schema; nếu hai thứ này mâu thuẫn, model sẽ đoán sai tên trường.
-- [ ] Sửa mô tả và thêm description cho từng trường
-- [ ] Test: in `EditTool().input_schema` và kiểm có description
+- [x] Sửa mô tả và thêm description cho từng trường
+- [x] Test: in `EditTool().input_schema` và kiểm có description (`test_edit_schema_fields_have_descriptions`, `test_edit_description_mentions_no_unknown_fields`)
+- **Ghi chú đã học được:**
+  - Docstring đầu file `edit.py` vẫn còn `old_text` sau khi đã sửa mô tả tool, phát hiện lúc dọn dẹp. Đổi tên một khái niệm thì tìm (grep) mọi chỗ nhắc đến nó, kể cả docstring và comment.
 
 ### F — Ghi file không nguyên tử
 - **Bất biến:** *sau một lần ghi, file hoặc là bản cũ nguyên vẹn, hoặc là bản mới nguyên vẹn, không có trạng thái ở giữa.*
 - **Nơi xảy ra:** `tools/write.py:53` và [`tools/edit.py:417`](../src/tap/tools/edit.py#L417). Mở file ở chế độ `"w"` sẽ xoá nội dung **ngay lập tức**, rồi mới ghi.
 - **Khái niệm:** ghi nguyên tử bằng cách ghi ra file tạm rồi `os.replace`. Phải đặt file tạm **cùng thư mục** với file đích, vì đổi tên giữa hai ổ đĩa không còn nguyên tử. Trên Windows, `os.replace` lỗi nếu file đang bị chương trình khác mở.
 - **Gợi ý:** viết helper dùng chung, ví dụ `tools/_fs.py: atomic_write(path, text)`, rồi gọi nó từ `write` và `edit`.
-- [ ] Viết helper và test cho helper
-- [ ] Dùng helper trong `write` và `edit`
+- [x] Viết helper và test cho helper (`tools/_file_system.py: atomic_write`, `tests/test_file_system.py`)
+- [x] Dùng helper trong `write` và `edit`
 - **Ghi chú đã học được:**
+  - Các bước của `atomic_write`: `mkstemp` cùng thư mục → ghi → `flush` (bộ đệm Python sang OS) → `fsync` (OS xuống đĩa) → **đóng file** (Windows không đổi tên được file còn handle mở) → `os.replace`.
+  - Dọn file tạm bằng `except BaseException` để cả Ctrl+C (`KeyboardInterrupt`) cũng được dọn; lỗi khi dọn bị nuốt để không che lỗi gốc, rồi `raise` lại lỗi gốc nguyên vẹn để `write`/`edit` phân biệt theo kiểu lỗi.
+  - `newline=""` tắt việc tự đổi `\n` thành `\r\n` trên Windows: `write` giờ ghi đúng từng byte. Đây là thay đổi hành vi, nên ghi vào CHANGELOG.
+  - Gọi `os.replace` qua module (không `from os import replace`) để test monkeypatch được, giả lập lỗi khi đổi tên.
+
+Test: 394 → **414** (3 xfail có chủ đích). Docstring đầu file `read.py`/`edit.py` bỏ lịch sử phiên bản, chỉ mô tả hiện trạng.
+
+**Còn lại trước khi merge:**
+- [ ] Thử tay với Gemini thật: đọc file có một dòng rất dài (model có đọc tiếp bằng `offset=` không); edit `"aa"` trong `"aaa"` (model có thêm ngữ cảnh sau lỗi ambiguous không)
+- [ ] Commit, mở PR, merge
 
 ---
 
@@ -289,3 +311,5 @@ Test: 236 → 284 (phần A) → **394** (phần B; 3 xfail có chủ đích). T
 | 2026-12-14 | công ty | PR 3 phần B: chốt B1–B4 và allowlist; sửa `ask_in_terminal` (escape ký tự điều khiển + cảnh báo); bước block của `classify`; xác nhận lỗ `git.bat` của cmd.exe | Hiển thị phải là đơn ánh (in thẳng `\r` thì hai lệnh khác nhau trông như nhau); test pass vô nghĩa khi ca test bắt đầu bằng lệnh không nằm trong allowlist; `"r\r"` khác `r"\r"`; list khác tuple khi so `==`; an toàn nằm ở lớp bọc ngoài model, không nằm trong model |
 | 2026-12-15→16 | công ty | PR 3 phần B: vá `NoDefaultCurrentDirectoryInExePath` (vá trước, test sau + mutation check); nối lớp xin phép vào CLI (`_pick_ask`, `ask` bắt buộc); sửa câu từ chối cho đúng ở one-shot; tách dòng thông báo cho dễ đọc; bỏ mã kế hoạch (PR/B4/…) khỏi comment; README, CHANGELOG | Vá trước rồi tạm gỡ bản vá để thấy test đỏ cũng chứng minh được test có tác dụng; `env=` thay toàn bộ môi trường; test phụ thuộc biến môi trường của terminal; assert luôn đúng và lời gọi thiếu nhiều tham số cùng lúc làm test xanh vô nghĩa; tiền tố `f` chỉ áp cho một chuỗi |
 | 2026-12-16 | công ty | PR 3 phần B: `ask` trả về `Decision` (viết test trước, sửa `src/` hai nhịp để thấy lỗi gộp lý do thành test đỏ); hằng số lý do; mô tả tool `bash` nhắc bước xin phép; rút gọn docstring test; ghi lỗi lập luận lọt vào `text` sang danh sách nâng cấp | Enum luôn truthy; test câu chữ so với hằng số; model cần biết cơ chế tồn tại mới tin thông tin đúng |
+| 2026-12-18 | công ty | PR 4: F (`atomic_write` + test, dùng trong `write`/`edit`), E (mô tả và description của `edit`); viết test cho #5 (helper `_count_occurrences`) và #3, commit `wip` khi hết giờ | Thứ tự `flush` → `fsync` → đóng → `os.replace`; `newline=""` tắt dịch xuống dòng; `except BaseException` để dọn file tạm cả khi Ctrl+C |
+| 2026-12-19→20 | nhà | PR 4: nối `_count_occurrences` vào `apply_edits`, kiểm `empty_old` trước `no_operation`, helper raise với `sub` rỗng; `line_len` + hint OVERSIZE; dọn docstring/comment/khoảng trắng; Smart App Control chặn `pytest.exe` nên chạy `uv run python -m pytest` | `find("")` vẫn dừng, nên lý do raise là "không trả số vô nghĩa"; `Ellipsis` truthy; cắt chuỗi làm mất thông tin nên phải mang theo trong `Selection`; fixture phải làm các đáp án sai khác đáp án đúng |

@@ -101,8 +101,8 @@ def test_read_offset_limit_returns_exact_line_range(tmp_path: Path) -> None:
         {"path": "hello.txt", "offset": 50, "limit": 10}
     )
 
-    # Keep only real file lines; 
-    # and ignore metadata lines such as "[truncated]" or other bracketed markers.
+    # Keep only real file lines and ignore metadata lines such as "[truncated]"
+    # or other bracketed markers.
     returned = [ln for ln in result.output.splitlines() if ln and not ln.startswith("[")]
 
     assert result.ok is True
@@ -288,7 +288,7 @@ def test_read_hint_reports_next_offset_and_remaining(tmp_path: Path) -> None:
     assert "L51" in returned
     assert "L60" in returned
     assert "offset=61" in result.output
-    assert "remaining=40" in result.output    
+    assert "remaining=40" in result.output
 
 
 def test_read_no_hint_when_reaching_end(tmp_path: Path) -> None:
@@ -316,7 +316,8 @@ def test_read_no_hint_when_reaching_end(tmp_path: Path) -> None:
 
 def test_read_oversize_reports_next_offset(monkeypatch, tmp_path) -> None:
     """After a truncated line, the hint points to the next line (offset=2);
-    without it the model has no way to read past the long line."""
+    without it the model has no way to read past the long line. offset=1 (the
+    requested line) would be wrong: the model would read the same line forever."""
     monkeypatch.setattr(ReadTool, "MAX_CHARS", 10)
     file = tmp_path / "oversize.txt"
     file.write_text("x"*30 + "\nshort", encoding="utf-8")
@@ -327,7 +328,9 @@ def test_read_oversize_reports_next_offset(monkeypatch, tmp_path) -> None:
 
 def test_read_oversize_reports_line_length_in_chars(monkeypatch, tmp_path) -> None:
     """The size reported in chars is the length of the truncated line (30),
-    not the number of lines in the file (2) presented as chars."""
+    not the number of lines in the file (2) presented as chars, and the line
+    named is the truncated one (line 1), not file_len (2). The fixture has
+    file_len != the truncated line on purpose, so mixing them up fails."""
     monkeypatch.setattr(ReadTool, "MAX_CHARS", 10)
     file = tmp_path / "linelength.txt"
     file.write_text("x"*30 + "\nshort", encoding="utf-8")
@@ -335,6 +338,7 @@ def test_read_oversize_reports_line_length_in_chars(monkeypatch, tmp_path) -> No
 
     assert "30 chars" in result.output
     assert "2 chars" not in result.output
+    assert "line 1 of" in result.output
 
 
 def test_read_oversize_last_line_has_no_next_offset(monkeypatch, tmp_path) -> None:
