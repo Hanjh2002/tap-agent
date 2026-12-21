@@ -12,7 +12,7 @@
 | 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ☑ |
 | 2 | `fix/bash-process-tree` | #2 | 6–10h | ☐ |
 | 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ☑ |
-| 4 | `fix/read-edit-edges` | #3, #5, E, F | 4–6h | ◐ |
+| 4 | `fix/read-edit-edges` (PR #9) + `fix/read-oversize-edges` | #3, #5, E, F (đã merge) · G, I, J, K, L (phần 2) | 4–6h + khoảng 4–5h | ◐ |
 | 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h | ☐ |
 | 6 | `fix/session-cli` | #6, #8 | 3–4h | ☐ |
 | 7 | `chore/prompt-env-and-cleanup` | D, H | 2–3h | ☐ |
@@ -187,9 +187,64 @@ Test: 236 → 284 (phần A) → **394** (phần B; 3 xfail có chủ đích). T
 
 Test: 394 → **414** (3 xfail có chủ đích). Docstring đầu file `read.py`/`edit.py` bỏ lịch sử phiên bản, chỉ mô tả hiện trạng.
 
-**Còn lại trước khi merge:**
+- [x] Commit, mở PR, merge: PR #9, merge commit `ff86b45`
+
+### Phần 2 — `fix/read-oversize-edges`
+
+Tìm ra khi viết test cho hai ca biên còn sót của #3, và khi rà lại toàn bộ `read`/`edit` ngày 2026-12-21. Mọi mục dưới đây đều **đã chạy thử để xác nhận**.
+
+#### G — `\n` cuối file tạo ra một "dòng ma"
+- **Bất biến:** *số dòng mà `read` báo khớp với số dòng mà editor hiển thị.*
+- **Nơi xảy ra:** `read.py`, lời gọi `text.split("\n")` trong `ReadTool._run`. `split` coi `\n` là **dấu ngăn cách**, nên k dấu `\n` cho ra k + 1 mảnh. File `"a\n"` thành `["a", ""]`, tức 2 dòng.
+- **Bằng chứng:** đọc dòng 91..100 của file 100 dòng có `\n` cuối thì hint báo `offset=101, remaining=1`. Một dòng quá dài nằm cuối file vẫn kèm hint `continue with offset=2`. Đọc tiếp theo hint thì nhận về chuỗi rỗng.
+- [x] Test → sửa: helper `_split_lines` bỏ đúng **một** phần tử `""` cuối khi file kết thúc bằng `\n`. Test: `..._trailing_newline_has_no_next_offset`, `..._real_empty_line_after_still_hints_next_offset`, `test_read_hint_absent_when_limit_ends_at_last_line_before_trailing_newline`
+- **Ghi chú đã học được:**
+  - `\n` có hai cách hiểu: dấu ngăn cách (`split`) và dấu kết thúc (POSIX, editor, `splitlines`). Đặc tả chọn cách hiểu thứ hai.
+  - `split` không bao giờ trả về `[]`. `[""]` (một dòng rỗng) khác `[]` (không có dòng nào), và `[""]` là truthy. Với cách tách mới, cả `""` và `"\n"` đều cho `[""]`, nên `"\n"` được coi là file rỗng. Đây là ngoại lệ có chủ ý.
+  - Không dùng `splitlines()`, vì nó còn cắt dòng ở `\f`, ` `…, làm số dòng lệch so với editor. `rstrip("\n")` thì sửa quá tay: nó xoá luôn dòng rỗng thật, và test `real_empty_line` bắt được lỗi này.
+  - Đếm số test đỏ là chưa đủ, phải đọc **lý do** đỏ. Test 1c đỏ vì gõ nhầm `"uft-8"`, và lỗi gõ đó che mất lỗi thứ hai: fixture thiếu `\n` cuối, nên sau khi sửa chính tả, test sẽ xanh mà không kiểm được gì.
+
+#### I — Đếm ký tự ở biên `MAX_CHARS` lệch 1
+- **Bất biến:** *`len("\n".join(body)) ≤ max_chars`, và "truncated" chỉ xuất hiện khi dòng thật sự bị mất ký tự.*
+- **Nơi xảy ra:** `_select_lines`, ở điều kiện vào nhánh OVERSIZE và trong vòng lặp. Cả hai chỗ đều cộng `+1` cho **mỗi** dòng, trong khi `join` chỉ chèn `\n` **giữa** các dòng, nên luôn thừa 1.
+- **Bằng chứng:** với `MAX_CHARS = 10`, một dòng dài đúng 10 ký tự bị báo `truncated … has 10 chars, showing first 10`, dù dòng đã hiện đầy đủ.
+- [x] Test → sửa: đếm chính xác, chỉ cộng 1 ký tự cho `\n` từ dòng thứ hai trở đi. Test: `test_read_line_at_exact_cap_is_not_reported_truncated`, `test_read_line_one_over_cap_is_reported_truncated`, `test_read_char_cap_counts_newlines_exactly`, `test_read_char_cap_counts_newline_before_second_line`
+- **Ghi chú đã học được:**
+  - Lý do có `+1` lúc đầu: các dấu `\n` cũng chiếm chỗ trong output. Nhưng `+1` cho mọi dòng là **cận trên** (an toàn nhưng không chặt), nên sai đúng ở trường hợp vừa khít.
+  - Nếu chỉ sửa điều kiện OVERSIZE thì dòng dài đúng `MAX_CHARS` rơi xuống vòng lặp, vòng lặp lấy 0 dòng, và model đọc lại một dòng mãi. Hai chỗ phải sửa cùng nhau.
+  - Bất biến của vòng lặp: `running == len("\n".join(candidate[:n_taken]))`. Có thể tạm `assert` nó trong lúc sửa.
+  - Lỗi lệch 1 (`n_taken > 1` thay vì `>= 1`) sống sót qua cả suite, vì dòng thứ ba trong fixture luôn đẩy tổng vượt giới hạn. Mỗi cách cài đặt sai cần một fixture cho ra kết quả **khác** đáp án đúng.
+  - Sau khi sửa file thì số dòng lệch đi. Khi nhắc tới code, hãy nhắc theo tên hàm hoặc nội dung dòng.
+
+#### J, K, L — `read`/`edit` phản hồi đúng hơn cho model ☑
+
+| | Trước | Sau |
+|---|---|---|
+| **J. File có BOM** (thường gặp với file tạo bằng editor trên Windows) | `read` hiện cả ký tự BOM vô hình ở đầu dòng 1. Model copy dòng đó sang `edit` thì bị báo `not found`, đọc lại vẫn vậy, nên **kẹt vòng lặp, không sửa được dòng 1** | `read` đọc bằng `utf-8-sig`, bỏ BOM giống `edit`. Model copy gì từ `read` thì `edit` tìm thấy đúng cái đó. BOM vẫn được giữ trong file sau khi sửa |
+| **K. `edits: []`** | Báo `Edited … (0 replacements)`, `ok=True`, và ghi lại file dù không đổi gì. Model tưởng đã sửa xong | Bị từ chối ngay ở bước kiểm tham số (`min_length=1` trên `EditArgs.edits`), file không bị đụng tới. Schema gửi Gemini có `minItems: 1`, nên model được báo trước luật này |
+| **L. Hai edit cùng `old`** | Báo `overlap; merge them into a single edit`: sai loại lỗi, và lời khuyên "gộp" không làm được khi hai `new` khác nhau | Báo riêng lý do `duplicated`: `edits 1 and 2 replace the same text; keep only one of them`. Ca overlap thật (chồng một phần) giữ nguyên thông báo cũ |
+
+Test: 414 → 421 (sau G và I) → **425** (sau J, K, L; 3 xfail có chủ đích). Docstring/comment của `read.py`, `edit.py` và hai file test đã viết lại theo hiện trạng code; `tests/test_edit_tool.py` được chia lại theo nhóm.
+
+**Còn lại trước khi merge phần 2:**
+- [x] J, K, L
+- [ ] Dọn khoảng trắng thừa ở cuối dòng (`read.py`: dòng trống trong `_select_lines` và đoạn gọi `_select_lines`; `tests/test_read_tool.py`: ba dòng trống)
+- [x] CHANGELOG (thay đổi hành vi: `\n` cuối file, đếm ký tự chính xác, BOM, từ chối `edits: []`, lý do `duplicated`); README đồng bộ với code (số test, `read`/`edit`, `/config`, ý nghĩa tên)
 - [ ] Thử tay với Gemini thật: đọc file có một dòng rất dài (model có đọc tiếp bằng `offset=` không); edit `"aa"` trong `"aaa"` (model có thêm ngữ cảnh sau lỗi ambiguous không)
 - [ ] Commit, mở PR, merge
+
+### Mở rộng — phát hiện khi rà lại `read`/`edit`, có thể sửa ở PR khác
+
+Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute` bọc mọi lỗi thành `ok=False, "crashed unexpectedly"`. Vì vậy các mục dưới đây chỉ ảnh hưởng tới chất lượng, không ảnh hưởng tới độ ổn định.
+
+| Mục | Tình trạng | Bằng chứng | Hướng / PR đề xuất |
+|---|---|---|---|
+| **M1. `edit` đổi kiểu xuống dòng của cả file** | ☐ Đã chạy thử, xác nhận | File trộn `b'a\r\nb\nc\n'`, sửa `c` thành `C`, ra `b'a\r\nb\r\nC\r\n'` (dòng 2 bị đổi). File chỉ dùng CR `b'a\rb\rc'` ra `b'a\nb\nC'` (mọi dòng bị đổi). Vi phạm bất biến *"`edit` chỉ thay đúng các đoạn `old`"*: `_detect_line_ending` chọn **một** kiểu cho cả file | Không chuẩn hoá cả file nữa; tìm `old` trên bản đã chuẩn hoá rồi ánh xạ vị trí về file gốc. Phải thiết kế lại phần đọc/ghi của `edit`, nên làm **PR riêng**, khoảng 3–5h |
+| **M2. `read` không nhận ra file nhị phân, và đọc cả file vào RAM** | ☐ File nhị phân: đã xác nhận. Kích thước: **chưa kiểm** | `b'\x00\x01PNG\x00'` là UTF-8 hợp lệ nên được trả về như text. `read_text` nạp toàn bộ file **trước khi** áp `limit`/`MAX_CHARS`; `edit` cũng vậy | Có byte NUL thì báo là file nhị phân (cách git làm); chặn theo `stat().st_size`. Làm **PR "độ bền của read"**, khoảng 2–3h |
+| **M3. Thông báo AMBIGUOUS không nói các lần khớp nằm ở dòng nào** | ☐ Đã chạy thử | `old text found 2 times; include more surrounding lines`: model phải đọc lại file và tự đoán chỗ | Kèm số dòng của từng lần khớp. Đây là cải tiến, không phải lỗi. Gộp với L vào **PR "phản hồi của edit"** nếu L chưa làm ở phần 2 |
+| **M4. Không đọc được phần sau ký tự thứ `MAX_CHARS` của một dòng quá dài** | ☐ Giới hạn thiết kế | Ví dụ file JS đã minify: model chỉ thấy phần đầu dòng | Thêm tham số offset theo ký tự. Đây là tính năng mới, nên đưa vào **danh sách nâng cấp** |
+
+Đã kiểm và không thấy vấn đề: đọc `NUL`/`CON` trên Windows (không treo); symlink (`resolve()` kiểm root trên đường dẫn thật, `atomic_write` ghi vào file thật); `edit` không bắt `OSError` khi **đọc** file (registry đã bọc lại, chỉ là thông báo kém chi tiết hơn).
 
 ---
 
@@ -269,7 +324,7 @@ Test: 394 → **414** (3 xfail có chủ đích). Docstring đầu file `read.py
 - [ ] Chuyển `pytest` từ `dependencies` sang nhóm `dev` trong `pyproject.toml`
 - [ ] Khai báo `python-dotenv` và `httpx`, vì code import trực tiếp
 - [ ] Dọn chuỗi tiếng Việt còn sót: `tools/plan.py:62`, `tools/_paths.py:47`, và comment trong một số file test
-- [ ] README: sửa số test (158 → số thực tế); argparse: bỏ chữ "(v4)"
+- [x] README: sửa số test (158 → số thực tế, nay là 425, làm ở PR 4 phần 2); argparse: bỏ chữ "(v4)" (đã kiểm: `src/` không còn chuỗi này)
 - [ ] CHANGELOG: thêm mục `[0.4.1]` liệt kê các bản sửa
 
 ---
@@ -313,3 +368,4 @@ Test: 394 → **414** (3 xfail có chủ đích). Docstring đầu file `read.py
 | 2026-12-16 | công ty | PR 3 phần B: `ask` trả về `Decision` (viết test trước, sửa `src/` hai nhịp để thấy lỗi gộp lý do thành test đỏ); hằng số lý do; mô tả tool `bash` nhắc bước xin phép; rút gọn docstring test; ghi lỗi lập luận lọt vào `text` sang danh sách nâng cấp | Enum luôn truthy; test câu chữ so với hằng số; model cần biết cơ chế tồn tại mới tin thông tin đúng |
 | 2026-12-18 | công ty | PR 4: F (`atomic_write` + test, dùng trong `write`/`edit`), E (mô tả và description của `edit`); viết test cho #5 (helper `_count_occurrences`) và #3, commit `wip` khi hết giờ | Thứ tự `flush` → `fsync` → đóng → `os.replace`; `newline=""` tắt dịch xuống dòng; `except BaseException` để dọn file tạm cả khi Ctrl+C |
 | 2026-12-19→20 | nhà | PR 4: nối `_count_occurrences` vào `apply_edits`, kiểm `empty_old` trước `no_operation`, helper raise với `sub` rỗng; `line_len` + hint OVERSIZE; dọn docstring/comment/khoảng trắng; Smart App Control chặn `pytest.exe` nên chạy `uv run python -m pytest` | `find("")` vẫn dừng, nên lý do raise là "không trả số vô nghĩa"; `Ellipsis` truthy; cắt chuỗi làm mất thông tin nên phải mang theo trong `Selection`; fixture phải làm các đáp án sai khác đáp án đúng |
+| 2026-12-21 | công ty | PR #9 đã merge (`ff86b45`). PR 4 phần 2 trên `fix/read-oversize-edges`: G (`_split_lines`), I (đếm ký tự chính xác ở biên); 7 test mới; viết lại docstring/comment của `read.py` và file test; rà lại `read`/`edit`, tìm ra J, K, L và M1–M4 | `\n` là dấu ngăn cách hay dấu kết thúc; `[""]` khác `[]`; `+1` là cận trên chứ không phải giá trị chính xác; bất biến vòng lặp; test đỏ phải đỏ đúng lý do; số dòng lệch sau khi sửa file |

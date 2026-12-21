@@ -1,12 +1,17 @@
 """Edit tool — edit a file by exact string replacement.
 
 - The path must resolve inside project_root.
+- A call carries at least one edit: a successful edit always changes the file.
 - Each edit is a pair (old, new). old must be non-empty, differ from new, and
   occur at EXACTLY ONE start position in the file, overlapping matches
   included ("aa" in "aaa" occurs twice). This forces the model to pick an old
   with enough context to be unique.
 - All edits are located in the original text, not applied one after another,
-  and must not overlap each other.
+  and must not overlap each other. Two edits with the same old target the same
+  text and are reported as such, not as an overlap to merge.
+- A UTF-8 BOM is stripped before matching, as read strips it before showing
+  the file, so old copied from read's output matches. It is written back
+  afterwards.
 - All or nothing: if any edit fails, nothing is written. The file keeps its
   BOM and line endings (LF or CRLF), and is written atomically, so a failed
   write leaves the old content intact.
@@ -42,6 +47,7 @@ class EditArgs(BaseModel):
             "List of edits; each replaces `old` with `new`. "
             "All validated against the original before any write."
         ),
+        min_length=1,
     )
 
 
@@ -51,6 +57,7 @@ class EditError(Exception):
     OVERLAP = "overlap"
     EMPTY_OLD = "empty_old"
     NO_OPERATION = "no_operation"
+    DUPLICATED = "duplicated"
 
     def __init__(self, index, reason, message, other_index=None):
         super().__init__(message)
@@ -110,21 +117,27 @@ def _count_occurrences(text: str, sub: str) -> int:
 def apply_edits(original: str, edits: list[Edit]) -> str:
     """Apply a list of exact-text replacements to the original content.
 
-    Each edit must match exactly once in the original string. The function validates
-    every replacement first, rejects overlapping replacements, and then applies the
-    valid edits in a single pass to produce the updated text.
+    Each edit's old must occur at exactly one start position in the original
+    string. The function validates every replacement first, rejects replacements
+    that overlap or target the same text, and then applies them all in a single
+    pass to produce the updated text.
 
     Args:
         original: The source text before any edits are applied.
-        edits: Ordered replacements to apply. Each item contains the exact text to
-            find and the replacement text to insert.
+        edits: Replacements to apply, each with the exact text to find and the
+            text to put in its place. All are located in the original text, so
+            their order does not change the result; it only sets the 1-based
+            numbers used in error messages. An empty list returns original
+            unchanged; EditArgs rejects it before a tool call gets here.
 
     Returns:
-        The updated text with all valid replacements applied.
+        The updated text with all replacements applied.
 
     Raises:
-        EditError: If any replacement is invalid, ambiguous, or overlaps another
-            replacement range.
+        EditError: With reason empty_old or no_operation if an edit is invalid
+            on its own; not_found or ambiguous if its old does not match exactly
+            one place; overlap if two edits share part of the text; duplicated
+            if two edits target the same text.
     """
     # Store the character ranges for each replacement in the original text.
     # We use a [start, end) span so we can later reconstruct the output by slicing
@@ -182,17 +195,32 @@ def apply_edits(original: str, edits: list[Edit]) -> str:
         spans.append((start, end, edit.new))
 
     # Reject edits that touch the same region of the original string, because the
-    # result would be ambiguous and the operations cannot be applied deterministically.
+    # result would depend on the order they are applied in. Spans are half-open
+    # [start, end), so two spans intersect when each starts before the other ends;
+    # spans that only touch at one boundary (end_a == start_b) are allowed.
     for a in range(len(spans)):
         for b in range(a + 1, len(spans)):
             if spans[a][0] < spans[b][1] and spans[b][0] < spans[a][1]:
-                raise EditError(index=a + 1, other_index=b + 1,
-                                reason=EditError.OVERLAP,
-                                message=(
-                                    f"edits {a + 1} and {b + 1} overlap; "
-                                    "merge them into a single edit"
-                                )
-                )
+                # Identical spans are a special case of overlap: since every old
+                # matches exactly one place, equal spans mean equal old text.
+                # Merging does not help here (the two new values may conflict),
+                # so the model is told to keep only one edit instead.
+                if spans[a][:2] == spans[b][:2]:
+                    raise EditError(index=a + 1, other_index=b + 1,
+                                    reason=EditError.DUPLICATED,
+                                    message=(
+                                        f"edits {a + 1} and {b + 1} replace the same text; "
+                                        "keep only one of them"
+                                    )
+                    )
+                else:
+                    raise EditError(index=a + 1, other_index=b + 1,
+                                    reason=EditError.OVERLAP,
+                                    message=(
+                                        f"edits {a + 1} and {b + 1} overlap; "
+                                        "merge them into a single edit"
+                                    )
+                    )
 
     # Sort by start position so the output can be rebuilt in a single left-to-right
     # pass over the original string (spans index into the original, not the result).
