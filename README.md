@@ -4,13 +4,15 @@
 
 tap is a coding agent rebuilt from scratch to understand how these systems actually work under the hood. It's inspired by [tau](https://github.com/huggingface/tau), and deliberately kept small — a clear architecture and a real test suite matter more here than feature count.
 
-**Python 3.12+ · Gemini · 394 tests (no API key required to run them)**
+The name follows the agent loop the project grew from: **T**hink (the model reasons about the task), **A**ct (it calls a tool), **P**erceive (the tool's result goes back to the model), and repeat until the task is done.
+
+**Python 3.12+ · Gemini · 425 tests (no API key required to run them)**
 
 ## Features
 
 - **Five tools** — `read`, `write`, `edit`, `bash`, and `update_plan`, which lets the agent break a large task into a checklist and track its own progress.
-- **Line-range paging for `read`** — `offset`/`limit` let the agent page through large files instead of dumping the whole thing; oversize single lines are truncated safely instead of blowing the context budget.
-- **Atomic multi-edit for `edit`** — a single call can carry several `old`/`new` replacements; every one is validated (unique match, no overlaps, no no-ops) against the original content before anything is written, so a bad replacement never leaves a file half-patched.
+- **Line-range paging for `read`** — `offset`/`limit` let the agent page through large files instead of dumping the whole thing; oversize single lines are truncated safely instead of blowing the context budget. Whenever output stops early, a hint gives the offset of the next unread line. Lines are counted as editors count them (a trailing newline adds no empty line), and a UTF-8 BOM is not shown, so text copied from `read` matches what `edit` searches.
+- **Atomic multi-edit for `edit`** — a single call can carry several `old`/`new` replacements; every one is validated (unique match, no overlaps or duplicate targets, no no-ops, at least one edit) against the original content before anything is written, so a bad replacement never leaves a file half-patched. The file keeps its line endings and BOM, and is replaced atomically.
 - **Skills (progressive disclosure)** — drop a `SKILL.md` under `.agents/skills/` or `.tap/skills/` (project or user-level) and its name + description are injected into the system prompt as an index; the agent reads the full file with the `read` tool only when a task actually matches it.
 - **Project context via `AGENTS.md`** — if present at the project root, its contents are injected into the system prompt automatically.
 - **Tunable reasoning** — Gemini's thinking can be set across five levels (`off`/`low`/`medium`/`high`/`dynamic`), with the model's "thought" process shown separately (and dimmed) from its answer.
@@ -28,6 +30,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 | Command | Description |
 |---|---|
 | `/help` | Show the command list |
+| `/config` | Show each setting's effective value and where it comes from |
 | `/plan` | View the current plan (from `update_plan`) |
 | `/clear` | Reset the current session's transcript (the file itself isn't deleted) |
 | `/sessions` | List saved sessions |
