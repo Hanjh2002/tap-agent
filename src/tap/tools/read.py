@@ -3,10 +3,15 @@
 - Paths are resolved inside project_root or one of extra_read_roots (the skills
   directories). Only read is widened this way; write, edit and bash stay inside
   the project (least privilege: the model can read skills but not change them).
+- A UTF-8 BOM at the start of the file is not shown. The BOM is invisible, so
+  the model would copy it along with line 1, and edit, which strips the BOM
+  before matching, would then not find that text.
+- "\\n" ends a line rather than separating lines: a single trailing newline
+  does not add an empty last line, so "a\\nb\\n" has 2 lines, as in editors.
 - offset (1-indexed) and limit select a line range; output is also capped at
-  MAX_CHARS and always cut on a whole line.
+  MAX_CHARS (newlines between lines included) and always cut on a whole line.
 - A line longer than MAX_CHARS on its own is shown truncated, so reading always
-  moves forward.
+  moves forward. A line of exactly MAX_CHARS fits and is shown whole.
 - Whenever output stops before the end of the file, a trailing [...] hint gives
   the offset of the next unread line.
 """
@@ -25,19 +30,21 @@ from tap.tools.base import BaseTool, ToolResult
 
 # These five states are the possible outcomes of selecting lines; they form an
 # enum in disguise, and _render maps each one to a different output format.
-# File contains no lines to read.
+# File has no content: "" or a lone "\n".
 EMPTY = "empty"
 
-# Requested offset is beyond the end of the file.
+# Requested offset is beyond the last line.
 PAST_END = "past_end"
 
-# A single line exceeds the maximum character limit.
+# The first requested line alone is longer than max_chars; it is shown cut to
+# max_chars, so it really lost chars.
 OVERSIZE = "oversize"
 
-# More content remains after reaching the maximum character limit.
+# Lines remain after the selection, which stopped at the line limit or at the
+# char cap.
 MORE = "more"
 
-# Selected lines reach the end of the file.
+# The selection reaches the last line of the file.
 COMPLETE = "complete"
 
 
@@ -46,24 +53,36 @@ COMPLETE = "complete"
 # OVERSIZE (0 elsewhere); _render only reads fields that are valid for the
 # selected state.
 class Selection(BaseModel):
-    """A selection of content from a file."""
-    body: list[str]
+    """The lines chosen for one read call, plus what _render needs to describe
+    them. Line fields count lines (1-indexed); line_len and shown_chars count
+    chars within a single line."""
+    body: list[str]      # lines returned this call, without "\n"
     state: Literal["empty", "past_end", "oversize", "more", "complete"]
+    # First line not returned, i.e. where the next read starts. It equals
+    # requested_offset + len(body), and is file_len + 1 after the last line.
     next_offset: int
-    remaining: int
-    requested_offset: int
+    remaining: int       # lines from next_offset to the end of the file
+    requested_offset: int  # the offset the model asked for
     file_len: int        # number of lines in the file, not chars
     # Length in chars of the truncated line before it was cut. _render cannot
     # recover it from body, which holds only the first max_chars of the line.
     line_len: int
-    shown_chars: int
+    shown_chars: int     # chars of that line actually shown (OVERSIZE only)
 
 
 def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
-    """Select lines from all_lines, with offset and limit."""
+    """Choose which lines of all_lines to return, starting at offset (1-indexed).
+
+    The selection stops at whichever comes first: limit lines, the end of the
+    file, or max_chars, where max_chars bounds len("\\n".join(body)). It never
+    returns zero lines when offset points at a line, so reading always moves
+    forward.
+    """
     total = len(all_lines)
-    # An empty file produces [''] from ''.split('\n'), not []. Therefore the
-    # content check is required; len(all_lines) == 0 is never true here.
+    # _split_lines turns both "" and "\n" into [''], never [], so an empty file
+    # is recognised by content; len(all_lines) == 0 is never true here. Treating
+    # a lone "\n" as empty is a deliberate exception: by the line rule it would
+    # be one empty line, but there is nothing to show either way.
     if all_lines == [""]:
         return Selection(
             body=[],
@@ -92,15 +111,16 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
     end = min(start + limit, total)
     candidate = all_lines[start:end]
     n_taken = 0   # number of lines taken
-    running = 0   # total number of chars taken
+    running = 0   # exact length of "\n".join(candidate[:n_taken])
 
-    # If the first line exceeds the cap by itself, taking zero lines would
-    # leave next_offset == offset and make the model read the same line forever.
-    # Force one sliced line so the invariant "never return zero lines when
-    # start < total" always holds.
-    # +1 proxies the newline character; it is slightly conservative but keeps
-    # the cap as a safety boundary.
-    if len(candidate[0]) + 1 > max_chars:
+    # A single line has no "\n" in the output, so it fits if its length is at
+    # most max_chars. If the first line is longer, taking zero lines would
+    # leave next_offset == offset and make the model read the same line forever,
+    # so one line is forced, cut to max_chars.
+    # Never returning zero lines when start < total holds in both cases: either
+    # this branch returns one line, or the first line fits (len <= max_chars)
+    # and the loop below takes it.
+    if len(candidate[0]) > max_chars:
         n_taken += 1
         next_offset = offset + n_taken
         return Selection(
@@ -116,9 +136,13 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
 
     # This loop only counts n_taken. It does not return or build Selection;
     # next_offset, remaining, and state are all derived after the loop.
+    # "\n".join puts a newline only between lines, so a line adds 1 char for the
+    # newline before it unless it is the first line taken. This keeps running
+    # equal to the real output length, so a selection that fits max_chars
+    # exactly is not cut one line early.
     for line in candidate:
-        new_running = running + len(line) + 1
-
+        new_running = running + len(line) + 1 if n_taken >= 1 else running + len(line)
+ 
         if new_running > max_chars:
             break
 
@@ -142,7 +166,27 @@ def _select_lines(all_lines, offset, limit, max_chars) -> Selection:
     )
 
 
+def _split_lines(text):
+    """Split text into lines, with "\\n" ending a line rather than separating
+    lines.
+
+    text.split("\\n") yields one more piece than there are newlines, so a file
+    ending with "\\n" would get an empty phantom last line, and hints would send
+    the model to read it. Exactly one trailing "" is dropped: "a\\n\\n" keeps its
+    real empty line and gives ["a", ""]. Only "\\n" splits, unlike
+    str.splitlines(), which also splits on chars such as "\\f" and "\\u2028" and
+    would shift line numbers away from what editors show.
+    """
+    lines = text.split("\n")
+
+    if text.endswith("\n"):
+        lines.pop()
+    return lines
+
+
 def _render(selection: Selection, path) -> str:
+    """Turn a Selection into the text the model sees: the lines joined by "\\n",
+    then a bracketed hint when there is something to say about them."""
     body_text = "\n".join(selection.body)
     # Metadata must start on its own line with "\n\n[". Tests filter content
     # lines using not startswith("["); appending metadata to a content line
@@ -222,7 +266,7 @@ class ReadTool(BaseTool):
             return ToolResult(output=f"Path is a directory, not a file: {args.path}", ok=False)
 
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8-sig")
         except UnicodeDecodeError:
             return ToolResult(
                 output=f"File is not valid UTF-8 text: {args.path}",
@@ -231,6 +275,11 @@ class ReadTool(BaseTool):
         except PermissionError:
             return ToolResult(output=f"Permission denied: {args.path}", ok=False)
 
-        sel = _select_lines(text.split("\n"), args.offset, args.limit, self.MAX_CHARS)
+        sel = _select_lines(
+            all_lines=_split_lines(text), 
+            offset=args.offset, 
+            limit=args.limit, 
+            max_chars=self.MAX_CHARS
+        )
 
         return ToolResult(output=_render(sel, args.path), ok=True)

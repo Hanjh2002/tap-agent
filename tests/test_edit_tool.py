@@ -5,9 +5,14 @@ happened. An edit either applies at exactly one place in the original text, or
 the whole call fails with a reason the model can act on, and the file is left
 byte-for-byte unchanged.
 
-Layout: EditTool.execute (file handling), the input schema and description the
-model sees, line-ending/BOM preservation, then apply_edits (the pure matching
-logic, tested without touching the disk).
+Layout:
+  - EditTool.execute: file handling, argument validation, several edits in one
+    call, line endings and BOM (including text copied from read).
+  - The input schema and description the model sees.
+  - apply_edits, the pure matching logic, tested without touching the disk:
+    matching a single edit, edits rejected before searching, several edits
+    together, output side effects.
+  - _count_occurrences, the counting helper used by apply_edits.
 """
 
 from __future__ import annotations
@@ -17,9 +22,19 @@ import itertools
 
 import pytest
 from tap.tools.edit import Edit, EditTool, EditError, apply_edits, _count_occurrences
+from tap.tools.read import ReadTool
 
 
-# ---------- EditTool.execute ----------
+# ---------- helpers ----------
+
+def write_file(root: Path, name: str, content: str) -> Path:
+    """Create root/name with the given UTF-8 content and return its path."""
+    path = root / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+# ---------- EditTool.execute: file handling ----------
 
 def test_edit_replaces_unique_text(tmp_path: Path) -> None:
     file = tmp_path / "test.py"
@@ -32,6 +47,21 @@ def test_edit_replaces_unique_text(tmp_path: Path) -> None:
 
     assert result.ok is True
     assert file.read_text() == "def foo():\n    return 42\n"
+
+
+def test_edit_preserves_unique_context(tmp_path: Path) -> None:
+    """Only the matched span changes: "y = 1" also contains "= 1" but is not
+    part of the match "x = 1", so it stays as is."""
+    file = tmp_path / "test.py"
+    file.write_text("x = 1\ny = 1\n")
+
+    result = EditTool(project_root=tmp_path).execute({
+        "path": "test.py",
+        "edits": [Edit(old="x = 1", new="x = 999")],
+    })
+
+    assert result.ok is True
+    assert file.read_text() == "x = 999\ny = 1\n"
 
 
 def test_edit_fails_when_text_not_found(tmp_path: Path) -> None:
@@ -95,26 +125,122 @@ def test_edit_denies_path_traversal(tmp_path: Path) -> None:
     assert "outside" in result.output.lower()
 
 
-def test_edit_preserves_unique_context(tmp_path: Path) -> None:
-    """Only the matched span changes: "y = 1" also contains "= 1" but is not
-    part of the match "x = 1", so it stays as is."""
-    file = tmp_path / "test.py"
-    file.write_text("x = 1\ny = 1\n")
-
-    result = EditTool(project_root=tmp_path).execute({
-        "path": "test.py",
-        "edits": [Edit(old="x = 1", new="x = 999")],
-    })
-
-    assert result.ok is True
-    assert file.read_text() == "x = 999\ny = 1\n"
-
+# ---------- EditTool.execute: argument validation ----------
 
 def test_edit_missing_args_fails(tmp_path: Path) -> None:
     result = EditTool(project_root=tmp_path).execute({"path": "foo"})
 
     assert result.ok is False
     assert "invalid arguments" in result.output.lower()
+
+
+def test_edit_empty_edits_list_is_rejected(tmp_path: Path) -> None:
+    """A successful edit must change at least one place, so an empty list is
+    refused at validation, before the file is opened. Without the check the
+    call reported "Edited ... (0 replacements)" with ok=True and rewrote the
+    file with the same content."""
+    file = tmp_path / "emptyedits.txt"
+    file.write_bytes(b"hello\n")
+
+    before = file.read_bytes()
+    result = EditTool(project_root=tmp_path).execute({
+        "path": "emptyedits.txt",
+        "edits": []
+    })
+
+    assert result.ok is False
+    assert file.read_bytes() == before
+
+
+# ---------- EditTool.execute: several edits in one call ----------
+
+def test_multiple_valid_edits_all_applied(tmp_path: Path) -> None:
+    path = write_file(tmp_path, "f.txt", "abcdefghi")
+
+    result = EditTool(project_root=tmp_path).execute({
+        "path": "f.txt",
+        "edits": [Edit(old="abc", new="X"), Edit(old="def", new="Y")],
+    })
+
+    assert result.ok is True
+    assert path.read_text() == "XYghi"
+
+
+def test_atomic_third_edit_fails_leaves_file_untouched(tmp_path):
+    """All or nothing: edits 1 and 2 are valid, edit 3 is not found, so none of
+    them is written. The message names the failing edit (3)."""
+    path = write_file(tmp_path,
+                      "f.txt",
+                      "abcdefghi")
+    before = path.read_bytes()
+
+    tool = EditTool(project_root=tmp_path)
+    result = tool.execute({
+        "path": "f.txt",
+        "edits": [Edit(old="abc", new="X"),
+                  Edit(old="def", new="Y"),
+                  Edit(old="mno", new="Z")]
+    })
+
+    after = path.read_bytes()
+    assert after == before
+    assert result.ok is False
+    assert "not found" in result.output.lower()
+    assert "no edits were applied" in result.output.lower()
+    assert "3" in result.output
+
+
+# ---------- EditTool.execute: line endings and BOM ----------
+
+def test_edit_preserves_crlf(tmp_path: Path) -> None:
+    """The model writes `old`/`new` with "\\n". Matching happens on text
+    normalized to LF, then the file's own line ending ("\\r\\n" here) is put
+    back, so the rest of the file is not rewritten."""
+    file = tmp_path / "crlf.py"
+    file.write_bytes(b"def foo():\r\n    return 1\r\n")
+
+    result = EditTool(project_root=tmp_path).execute({
+        "path": "crlf.py",
+        "edits": [Edit(old="return 1", new="return 2")],
+    })
+
+    assert result.ok is True
+    assert file.read_bytes() == b"def foo():\r\n    return 2\r\n"
+
+
+def test_edit_preserves_bom(tmp_path: Path) -> None:
+    """A UTF-8 byte order mark (EF BB BF) at the start of the file survives the
+    edit; it is stripped before matching and written back afterwards."""
+    file = tmp_path / "bom.txt"
+    file.write_bytes(b"\xef\xbb\xbfhello world")
+
+    result = EditTool(project_root=tmp_path).execute({
+        "path": "bom.txt",
+        "edits": [Edit(old="world", new="there")],
+    })
+
+    assert result.ok is True
+    assert file.read_bytes() == b"\xef\xbb\xbfhello there"
+
+
+def test_edit_first_line_copied_from_read_of_bom_file(tmp_path: Path) -> None:
+    """The text read shows is the text edit searches in. The model copies `old`
+    from read's output, so if read kept the invisible BOM on line 1, edit (which
+    strips it) would report "not found", and reading again would not help.
+    After the edit the BOM is still in the file's bytes."""
+    file = tmp_path / "copied.txt"
+    file.write_bytes(b"\xef\xbb\xbfimport os\nx = 1\n")
+
+    read_result = ReadTool(project_root=tmp_path).execute({"path": "copied.txt"})
+    first = read_result.output.split("\n")[0]
+
+    edit_result = EditTool(project_root=tmp_path).execute({
+        "path": "copied.txt",
+        "edits": [Edit(old=first, new="import sys")]
+    })
+
+    assert edit_result.ok is True
+    assert file.read_bytes() == b"\xef\xbb\xbfimport sys\nx = 1\n"
 
 
 # ---------- what the model sees: input_schema and description ----------
@@ -154,53 +280,21 @@ def test_edit_description_mentions_no_unknown_fields() -> None:
     assert "old_text" not in EditTool.description
 
 
-# ---------- line endings and BOM ----------
-
-def test_edit_preserves_crlf(tmp_path: Path) -> None:
-    """The model writes `old`/`new` with "\\n". Matching happens on text
-    normalized to LF, then the file's own line ending ("\\r\\n" here) is put
-    back, so the rest of the file is not rewritten."""
-    file = tmp_path / "crlf.py"
-    file.write_bytes(b"def foo():\r\n    return 1\r\n")
-
-    result = EditTool(project_root=tmp_path).execute({
-        "path": "crlf.py",
-        "edits": [Edit(old="return 1", new="return 2")],
-    })
-
-    assert result.ok is True
-    assert file.read_bytes() == b"def foo():\r\n    return 2\r\n"
-
-
-def test_edit_preserves_bom(tmp_path: Path) -> None:
-    """A UTF-8 byte order mark (EF BB BF) at the start of the file survives the
-    edit; it is stripped before matching and written back afterwards."""
-    file = tmp_path / "bom.txt"
-    file.write_bytes(b"\xef\xbb\xbfhello world")
-
-    result = EditTool(project_root=tmp_path).execute({
-        "path": "bom.txt",
-        "edits": [Edit(old="world", new="there")],
-    })
-
-    assert result.ok is True
-    assert file.read_bytes() == b"\xef\xbb\xbfhello there"
-
-
-# ---------- apply_edits (pure function, no disk) ----------
-
-def write_file(root: Path, name: str, content: str) -> Path:
-    """Create root/name with the given UTF-8 content and return its path."""
-    path = root / name
-    path.write_text(content, encoding="utf-8")
-    return path
-
+# ---------- apply_edits: matching a single edit ----------
 
 def test_single_edit_replaces_once() -> None:
     assert apply_edits(
         "hello world",
         [Edit(old="world", new="there")],
     ) == "hello there"
+
+
+def test_old_absent_raises_not_found():
+    with pytest.raises(EditError) as exc:
+        apply_edits("hello",
+                    [Edit(old="xyz", new="q")])
+    assert exc.value.reason == "not_found"
+    assert exc.value.index == 1
 
 
 def test_old_matching_twice_raises_ambiguous() -> None:
@@ -239,13 +333,7 @@ def test_apply_edits_ambiguous_message_counts_overlapping_matches() -> None:
     assert "3 times" in exc.value.message
 
 
-def test_old_absent_raises_not_found():
-    with pytest.raises(EditError) as exc:
-        apply_edits("hello",
-                    [Edit(old="xyz", new="q")])
-    assert exc.value.reason == "not_found"
-    assert exc.value.index == 1
-
+# ---------- apply_edits: edits rejected before searching ----------
 
 def test_empty_old_raises_empty():
     with pytest.raises(EditError) as exc:
@@ -278,6 +366,8 @@ def test_old_equal_new_raises_no_operation():
     assert exc.value.index == 1
 
 
+# ---------- apply_edits: several edits together ----------
+
 def test_overlapping_edits_raise_with_both_indices():
     """Edit "abc" covers [0, 3) and edit "cde" covers [2, 5); they share "c",
     so the result would depend on order. The error names both edits."""
@@ -286,6 +376,20 @@ def test_overlapping_edits_raise_with_both_indices():
                     [Edit(old="abc", new="X"), Edit(old="cde", new="Y")]
                 )
     assert exc.value.reason == "overlap"
+    assert {exc.value.index, exc.value.other_index} == {1, 2}
+
+
+def test_edit_duplicate_old_reports_same_target() -> None:
+    """Two edits with the same `old` target the same span, [0, 3) here, which
+    is a special case of overlap. It gets its own reason because merging, the
+    advice for a partial overlap, cannot resolve two different `new` values for
+    one span; the model has to keep only one of the edits."""
+    with pytest.raises(EditError) as exc:
+        apply_edits("abc",
+                    [Edit(old="abc", new="X"), Edit(old="abc", new="Y")])
+
+    assert exc.value.reason == EditError.DUPLICATED
+    assert "merge" not in exc.value.message
     assert {exc.value.index, exc.value.other_index} == {1, 2}
 
 
@@ -328,41 +432,7 @@ def test_edits_resolved_against_original_not_intermediate():
                        ) == "b c"
 
 
-def test_atomic_third_edit_fails_leaves_file_untouched(tmp_path):
-    """All or nothing: edits 1 and 2 are valid, edit 3 is not found, so none of
-    them is written. The message names the failing edit (3)."""
-    path = write_file(tmp_path,
-                      "f.txt",
-                      "abcdefghi")
-    before = path.read_bytes()
-
-    tool = EditTool(project_root=tmp_path)
-    result = tool.execute({
-        "path": "f.txt",
-        "edits": [Edit(old="abc", new="X"),
-                  Edit(old="def", new="Y"),
-                  Edit(old="mno", new="Z")]
-    })
-
-    after = path.read_bytes()
-    assert after == before
-    assert result.ok is False
-    assert "not found" in result.output.lower()
-    assert "no edits were applied" in result.output.lower()
-    assert "3" in result.output
-
-
-def test_multiple_valid_edits_all_applied(tmp_path: Path) -> None:
-    path = write_file(tmp_path, "f.txt", "abcdefghi")
-
-    result = EditTool(project_root=tmp_path).execute({
-        "path": "f.txt",
-        "edits": [Edit(old="abc", new="X"), Edit(old="def", new="Y")],
-    })
-
-    assert result.ok is True
-    assert path.read_text() == "XYghi"
-
+# ---------- apply_edits: side effects ----------
 
 def test_apply_edits_prints_nothing_to_stdout(capsys) -> None:
     """apply_edits prints nothing; a leftover debug print would mix into the
@@ -375,6 +445,8 @@ def test_apply_edits_prints_nothing_to_stdout(capsys) -> None:
     captured = capsys.readouterr()
     assert captured.out == "", f"apply_edits should not print to stdout: {captured.out!r}"
 
+
+# ---------- _count_occurrences ----------
 
 def test_count_occurrences_counts_overlapping_positions() -> None:
     """Counts start positions, overlaps included, where str.count would not:
