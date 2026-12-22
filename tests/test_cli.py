@@ -261,9 +261,10 @@ def test_load_settings_does_not_prompt_when_key_present(monkeypatch, tmp_path):
 # Setup shared by the tests below:
 # - X is the session being resumed; Y is the session the REPL had open before
 #   /resume, so the agent starts with Y's append as its on_message callback.
-# - X and Y live in different directories: session ids are timestamps to the
-#   second, so two new_session() calls in one store would return the same file
-#   (bug #8) and the test could no longer tell X from Y.
+# - X and Y live in different directories (Y's is a subdirectory of X's).
+#   new_session never reuses an existing file, so one directory would also
+#   give two different files; separate directories just make it plain, without
+#   knowing how IDs are drawn, that X and Y can never be the same file.
 # - The provider is a stub that fails if called: /resume must not call the model.
 #
 # Invariant under test: after /resume, the transcript in memory equals the
