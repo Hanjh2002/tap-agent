@@ -61,8 +61,6 @@ HELP_TEXT = """Slash commands:
   /new               — end the current session and start a new one
 """
 
-REPLY_LANGUAGE_CHOICES = {"1": "auto", "2": "vi", "3": "en"}
-
 # Env vars whose value the user typed in at a prompt this run (not from env/.env).
 _ENTERED_THIS_SESSION: set[str] = set()
 
@@ -108,23 +106,6 @@ def _prompt_for_model() -> None:
     print(f"[i] Using model: {model}")
 
 
-def _prompt_for_reply_language() -> None:
-    """Prompt for the agent reply language, set it in os.environ for the current session."""
-    print("[i] Choose the reply language for the agent:")
-    print("    1) Auto (match the user's language)")
-    print("    2) Vietnamese")
-    print("    3) English")
-    try:
-        choice = input("    Select [1]: ").strip()
-    except (KeyboardInterrupt, EOFError):
-        choice = "1"
-
-    language = REPLY_LANGUAGE_CHOICES.get(choice, "auto")  # Enter or garbage -> auto
-    os.environ["TAP_LANGUAGE"] = language  # pydantic Settings will re-read it
-    _ENTERED_THIS_SESSION.add("TAP_LANGUAGE")
-    print(f"[i] Agent reply language: {language}")
-
-
 def _config_sources(env_file: Path) -> dict[str, str]:
     """Where each setting's effective value comes from, keyed by env var name.
 
@@ -156,8 +137,6 @@ def load_settings() -> Settings:
         _prompt_for_key()
         if "TAP_MODEL" not in os.environ:
             _prompt_for_model()
-        if "TAP_LANGUAGE" not in os.environ:
-            _prompt_for_reply_language()
         try:
             settings = Settings()  # retry after injecting the key
         except ValidationError as e:
@@ -213,7 +192,6 @@ def build_agent_and_harness(
         tools,
         project_root=project_root,
         skills=skills,
-        language=settings.tap_language,
     )
 
     agent = Agent(

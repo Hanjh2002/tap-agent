@@ -11,7 +11,6 @@ def test_settings_loads_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # Override environment variables
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-api-key")
     monkeypatch.setenv("TAP_MODEL", "gemini-dummy-model")
-    monkeypatch.setenv("TAP_LANGUAGE", "auto")
     monkeypatch.setenv("TAP_MAX_ITERATIONS", "5")
     monkeypatch.setenv("TAP_THINKING", "off")
 
@@ -22,6 +21,23 @@ def test_settings_loads_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     
     assert settings.gemini_api_key == "dummy-api-key"
     assert settings.tap_model == "gemini-dummy-model"
-    assert settings.tap_language == "auto"
     assert settings.tap_max_iterations == 5
     assert settings.tap_thinking == "off"
+
+
+def test_settings_ignores_removed_tap_language_in_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A .env written for an older version may still set TAP_LANGUAGE, which is no
+    longer a setting. Settings must load anyway (extra="ignore"), not refuse to
+    start; the stale value is simply dropped."""
+    monkeypatch.chdir(tmp_path)  # Settings reads .env from the current directory
+    (tmp_path / ".env").write_text(
+        "GEMINI_API_KEY=key-from-dotenv\nTAP_LANGUAGE=vi\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    settings = Settings()
+
+    assert settings.gemini_api_key == "key-from-dotenv"
+    assert "tap_language" not in Settings.model_fields
