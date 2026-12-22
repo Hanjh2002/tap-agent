@@ -14,13 +14,13 @@ All notable changes to `tap` are documented here. Format loosely follows [Keep a
 - **`/config` slash command.** Prints each setting's effective value and its source (`env var`, `.env`, `entered this session`, or `default`) plus the path of the `.env` being read. The API key is shown as its last 4 characters only.
 
 ### Changed
-- The reply-language prompt (`TAP_LANGUAGE`) is now asked together with the key/model prompts, i.e. only when `GEMINI_API_KEY` is missing — no longer on every run. Previously it ignored a `TAP_LANGUAGE` set in `.env` (pydantic-settings does not export `.env` into `os.environ`) and the answer then overrode the `.env` value.
 - An empty plan is shown as `(empty plan)` (in `/plan` and in the `update_plan` result) instead of a Vietnamese placeholder; the `ValueError` for empty path roots is in English too.
 - `write` stores content byte for byte: on Windows it no longer turns each `\n` into `\r\n` (content that already has `\r\n` keeps it). `edit` still keeps the file's existing line endings and BOM.
 - `write` and `edit` error messages say the file was not changed; a permission error suggests the file may be read-only or open in another program and asks the model to check with the user instead of retrying; a `UnicodeEncodeError` (e.g. a lone surrogate from a broken `\u` escape) gets its own message naming the bad characters.
 
 ### Removed
-- **CLI UI language (`TAP_UI_LANGUAGE`, `--ui-language`, `UI_TEXT`/`ui_text()`).** CLI strings are English only again; the startup "Select UI language" prompt is gone. The agent's reply language is still configurable via `TAP_LANGUAGE`.
+- **CLI UI language (`TAP_UI_LANGUAGE`, `--ui-language`, `UI_TEXT`/`ui_text()`).** CLI strings are English only again; the startup "Select UI language" prompt is gone.
+- **Reply language setting (`TAP_LANGUAGE`).** The agent always replies in the language the user writes in; a fixed reply language can no longer be forced. The reply-language question is gone from the prompts shown when `GEMINI_API_KEY` is missing, and `/config` no longer lists `TAP_LANGUAGE`. A `TAP_LANGUAGE` left in an existing `.env` is ignored without an error.
 
 ### Fixed
 - **Ctrl+C now repairs the transcript even when a tool call id was used before.** `cancel_pending_tool_calls()` used to treat a call as answered if *any* result in the transcript had its id; ids repeated across turns, so an interrupted call could stay unanswered and the next Gemini request failed with `INVALID_ARGUMENT`. It now checks only the last assistant message with tool calls and pairs results with calls by position. *(83a0376)*

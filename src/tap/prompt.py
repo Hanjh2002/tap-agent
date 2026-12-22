@@ -113,41 +113,17 @@ def _format_skills_block(skills: Sequence[Skill]) -> str:
     )
 
 
-def _language_directive(language: str) -> str:
-    """Build the language instruction injected into the system prompt.
-
-    "auto"        -> mirror the user's language.
-    "vi"/"en"/... -> force that specific language.
-    unknown code  -> mirror the user's language.
-    """
-
-    language_names = {
-        "vi": "Vietnamese",
-        "en": "English",
-        "ja": "Japanese",
-        "ko": "Korean",
-    }
-
-    code = language.strip().lower()
-    language_name = language_names.get(code)
-
-    if code == "auto" or language_name is None:
-        return (
-            "Always respond in the same language used by the user. "
-            "Do NOT default to Vietnamese or any other language."
-        )
-
-    return (
-        f"The user has chosen {language_name} as the reply language. "
-        f"ALWAYS respond in {language_name}, even if the user writes in another language."
-    )
+# Appended last to every system prompt: the agent replies in the user's language.
+REPLY_LANGUAGE_DIRECTIVE = (
+    "Always respond in the same language used by the user. "
+    "Do NOT default to Vietnamese or any other language."
+)
 
 
 def build_system_prompt(
     tools: list[BaseTool],
     project_root: Path | None = None,
     skills: Sequence[Skill] | None = None,
-    language: str = "auto",
 ) -> str:
     """Build system prompt: identity + tool descriptions + project context + skills.
 
@@ -157,10 +133,6 @@ def build_system_prompt(
         skills: If given, insert the skill index. ONLY inserted when the `read` tool
             exists — because the model needs `read` to load a skill's body; advertising
             a skill it can't read is pointless.
-        language: Language mode. "auto" (default) mirrors the user's language;
-            a language code like "vi" or "en" forces every reply into that
-            language regardless of what the user writes. Unknown codes fall
-            back to mirroring.
     """
     parts = [IDENTITY]
 
@@ -180,5 +152,5 @@ def build_system_prompt(
     if skills and _has_tool(tools, "read"):
         parts.append(_format_skills_block(skills))
 
-    parts.append(_language_directive(language))
+    parts.append(REPLY_LANGUAGE_DIRECTIVE)
     return "\n\n".join(parts)

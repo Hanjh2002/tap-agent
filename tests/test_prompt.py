@@ -58,36 +58,22 @@ def test_prompt_ignores_agents_md_that_is_directory(tmp_path: Path) -> None:
     assert "tap" in prompt.lower()
 
 
-# ----------------test tap language--------------
+# ---------- reply language ----------
 
-def test_language_auto_gives_mirror_directive() -> None:
-    prompt = build_system_prompt(tools=[], language="auto").lower()
 
-    assert "same language used by the user" in prompt
-    assert "do not default to vietnamese" in prompt
-
-def test_language_vi_forces_vietnamese() -> None:
-    prompt = build_system_prompt(tools=[], language="vi").lower()
-
-    assert "always respond in vietnamese" in prompt
-
-def test_language_en_forces_english() -> None:
-    prompt = build_system_prompt(tools=[], language="en").lower()
-
-    assert "always respond in english" in prompt
-
-def test_language_unknown_code_mirrors() -> None:
-    prompt = build_system_prompt(tools=[], language="fr").lower()
+def test_build_system_prompt_mirrors_user_language() -> None:
+    """The agent always replies in the language the user writes in; there is no
+    setting that forces one language."""
+    prompt = build_system_prompt(tools=[]).lower()
 
     assert "same language used by the user" in prompt
     assert "do not default to vietnamese" in prompt
+
 
 def test_old_hardcoded_vietnamese_default_is_gone() -> None:
     # The prompt used to hard-code a Vietnamese reply directive. It must not come
-    # back for any language setting. The Vietnamese text below is intentional:
-    # it is the exact old directive, so translating it would make the test pass
-    # vacuously.
-    for lang in ("auto", "vi", "en"):
-        prompt = build_system_prompt(tools=[], language=lang)
+    # back. The Vietnamese text below is intentional: it is the exact old
+    # directive, so translating it would make the test pass vacuously.
+    prompt = build_system_prompt(tools=[])
 
-        assert "Trả lời bằng tiếng Việt trừ khi" not in prompt
+    assert "Trả lời bằng tiếng Việt trừ khi" not in prompt

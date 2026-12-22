@@ -16,7 +16,7 @@ The name follows the agent loop the project grew from: **T**hink (the model reas
 - **Skills (progressive disclosure)** — drop a `SKILL.md` under `.agents/skills/` or `.tap/skills/` (project or user-level) and its name + description are injected into the system prompt as an index; the agent reads the full file with the `read` tool only when a task actually matches it.
 - **Project context via `AGENTS.md`** — if present at the project root, its contents are injected into the system prompt automatically.
 - **Tunable reasoning** — Gemini's thinking can be set across five levels (`off`/`low`/`medium`/`high`/`dynamic`), with the model's "thought" process shown separately (and dimmed) from its answer.
-- **Configurable reply language** — force replies into a specific language (`vi`/`en`/`ja`/`ko`) or leave it on `auto` to mirror whatever language the user writes in.
+- **Replies in your language** — the agent answers in whatever language you write in.
 - **Persistent memory** — every session is written to JSONL as it happens (crash-safe, append-only) and can be listed, reviewed, or resumed later via slash commands.
 - **Two modes** — an interactive REPL with slash commands, and a pipe-friendly one-shot mode (`tap "prompt"`) for scripting.
 - **Permission layer for `bash`** — every shell command the model wants to run is sorted into one of three classes before anything runs:
@@ -67,11 +67,10 @@ All settings are read from `.env` (or real environment variables) via `Settings`
 |---|---|---|
 | `GEMINI_API_KEY` | *(required)* | Gemini API key — get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
 | `TAP_MODEL` | `gemini-2.5-flash` | Gemini model to use |
-| `TAP_LANGUAGE` | `auto` | Agent reply language: `auto` \| `vi` \| `en` \| `ja` \| `ko` |
 | `TAP_MAX_ITERATIONS` | `10` | Max tool-call loop iterations per turn (1–50) |
 | `TAP_THINKING` | `dynamic` | Gemini thinking level: `off` \| `low` \| `medium` \| `high` \| `dynamic` |
 
-`.env` is read from the directory you run `tap` in, so each repo keeps its own config (and its own API key). If `GEMINI_API_KEY` is missing, the CLI prompts for the key, the model and the reply language for that run instead of failing outright. Type `/config` in the REPL to see each setting's effective value and where it comes from (env var, `.env`, entered this session, or default).
+`.env` is read from the directory you run `tap` in, so each repo keeps its own config (and its own API key). If `GEMINI_API_KEY` is missing, the CLI prompts for the key and the model for that run instead of failing outright. Type `/config` in the REPL to see each setting's effective value and where it comes from (env var, `.env`, entered this session, or default).
 
 ---
 
