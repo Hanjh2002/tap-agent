@@ -8,19 +8,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import argparse
 import os
 import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import truststore
 
 # Must run before importing modules that may build SSL contexts (google-genai/httpx):
 # use the OS certificate store so TLS works behind proxies with a custom CA.
 truststore.inject_into_ssl()
-
-from pathlib import Path
 
 from dotenv import dotenv_values
 from pydantic import ValidationError
@@ -29,22 +27,26 @@ from tap.agent import Agent
 from tap.config import ENV_FILE, Settings, thinking_budget_from_level
 from tap.events import AgentEvent
 from tap.harness import AgentHarness
+from tap.permissions import (
+    Decision,
+    ask_in_terminal,
+    deny_non_interactive,
+    make_permission_executor,
+)
 from tap.prompt import build_system_prompt
 from tap.providers.gemini import GeminiProvider
 from tap.skills import load_skills, skill_roots
 from tap.storage import Session, SessionStore
-from tap.permissions import (
-    ask_in_terminal, 
-    make_permission_executor, 
-    deny_non_interactive,
-    Decision
-)
 from tap.tools.bash import BashTool
 from tap.tools.edit import EditTool
 from tap.tools.plan import PlanState, PlanTool
 from tap.tools.read import ReadTool
 from tap.tools.registry import ToolRegistry
 from tap.tools.write import WriteTool
+
+
+# ---------- constants and module state ----------
+
 
 SEPARATOR = "─" * 50
 DEFAULT_MODEL = Settings.model_fields["tap_model"].default
@@ -63,8 +65,17 @@ HELP_TEXT = """Slash commands:
 
 REPLY_LANGUAGE_CHOICES = {"1": "auto", "2": "vi", "3": "en"}
 
+# /show prints at most this many lines of each tool output.
+TOOL_OUTPUT_MAX_LINES = 20
+
+# Width of the rule under the /sessions table header.
+SESSIONS_TABLE_WIDTH = 90
+
 # Env vars whose value the user typed in at a prompt this run (not from env/.env).
 _ENTERED_THIS_SESSION: set[str] = set()
+
+
+# ---------- settings: prompts and loading ----------
 
 
 def _prompt_for_key() -> None:
@@ -171,6 +182,22 @@ def load_settings() -> Settings:
     return settings
 
 
+# ---------- wiring: approval policy, agent and harness ----------
+
+
+def _pick_ask(prompt: str | None) -> Callable[[str], Decision]:
+    """Choose how commands that need approval are handled in this run mode.
+
+    One-shot (a prompt was given): refuse without asking, since no person may
+    be there and stdin may be a pipe. REPL: ask in the terminal. The test is
+    the same truthiness check as `if args.prompt:` in main, so an empty prompt
+    picks the same mode in both places.
+    """
+    if prompt:
+        return deny_non_interactive
+    return ask_in_terminal
+
+
 def build_agent_and_harness(
     session: Session,
     project_root: Path,
@@ -230,6 +257,9 @@ def build_agent_and_harness(
     return agent, harness, plan_state
 
 
+# ---------- rendering: events and stored messages ----------
+
+
 def _format_args(args: dict) -> str:
     """Format arguments concisely for CLI display."""
     if not args:
@@ -245,40 +275,6 @@ def _format_args(args: dict) -> str:
             parts.append(f"{k}={v}")
     return ", ".join(parts)
 
-
-def _render_message_for_show(msg) -> None:
-    """Format one message for /show. Truncate tool output for brevity."""
-    TOOL_OUTPUT_MAX_LINES = 20
-
-    if msg.role == "user":
-        print("💬 user")
-        for line in msg.content.splitlines() or [""]:
-            print(f"  {line}")
-        print()
-
-    elif msg.role == "assistant":
-        # Assistant may have text, tool_calls, or both
-        if msg.text:
-            print("🤖 assistant")
-            for line in msg.text.splitlines():
-                print(f"  {line}")
-            print()
-        for call in msg.tool_calls:
-            args_str = _format_args(call.arguments)
-            print("🤖 assistant → tool_call")
-            print(f"  {call.name}({args_str})")
-            print()
-
-    elif msg.role == "tool":
-        mark = "✓" if msg.ok else "✗"
-        print(f"🔧 tool: {msg.name} {mark}")
-        lines = msg.content.splitlines()
-        for line in lines[:TOOL_OUTPUT_MAX_LINES]:
-            print(f"  {line}")
-        if len(lines) > TOOL_OUTPUT_MAX_LINES:
-            remaining = len(lines) - TOOL_OUTPUT_MAX_LINES
-            print(f"  ... ({remaining} more lines, open the JSONL file to view the full output)")
-        print()
 
 def _render_repl_event(event: AgentEvent) -> None:
     """Render an event to stdout for REPL mode."""
@@ -312,6 +308,82 @@ def _render_repl_event(event: AgentEvent) -> None:
             print(SEPARATOR, flush=True)
 
 
+def _render_one_shot_event(event: AgentEvent) -> None:
+    """Render an event to stderr for one-shot mode.
+
+    stdout is kept for the final answer only (run_one_shot prints it at the end),
+    so piping `tap "..."` into another program gets just that text.
+    """
+    match event.type:
+        case "loading":
+            pass
+
+        case "thought":
+            for line in event.text.splitlines():
+                print(f"  💭 {line}", file=sys.stderr, flush=True)
+
+        case "assistant_text":
+            pass  # collected by run_one_shot, printed once at the end
+
+        case "tool_call_start":
+            args_str = _format_args(event.arguments)
+            print(
+                f"  → {event.tool_name}({args_str})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        case "tool_call_end":
+            mark = "✓" if event.ok else "✗"
+            print(
+                f"  {mark} {event.tool_name}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        case "agent_error":
+            print(f"[!] {event.message}", file=sys.stderr, flush=True)
+
+        case "agent_finish":
+            pass
+
+
+def _render_message_for_show(msg) -> None:
+    """Format one message for /show. Truncate tool output for brevity."""
+    if msg.role == "user":
+        print("💬 user")
+        for line in msg.content.splitlines() or [""]:
+            print(f"  {line}")
+        print()
+
+    elif msg.role == "assistant":
+        # Assistant may have text, tool_calls, or both
+        if msg.text:
+            print("🤖 assistant")
+            for line in msg.text.splitlines():
+                print(f"  {line}")
+            print()
+        for call in msg.tool_calls:
+            args_str = _format_args(call.arguments)
+            print("🤖 assistant → tool_call")
+            print(f"  {call.name}({args_str})")
+            print()
+
+    elif msg.role == "tool":
+        mark = "✓" if msg.ok else "✗"
+        print(f"🔧 tool: {msg.name} {mark}")
+        lines = msg.content.splitlines()
+        for line in lines[:TOOL_OUTPUT_MAX_LINES]:
+            print(f"  {line}")
+        if len(lines) > TOOL_OUTPUT_MAX_LINES:
+            remaining = len(lines) - TOOL_OUTPUT_MAX_LINES
+            print(f"  ... ({remaining} more lines, open the JSONL file to view the full output)")
+        print()
+
+
+# ---------- slash commands (in /help order) ----------
+
+
 def _cmd_config(settings: Settings) -> None:
     """Print each setting's effective value and where it comes from (read-only)."""
     env_file = Path.cwd() / ENV_FILE
@@ -327,15 +399,45 @@ def _cmd_config(settings: Settings) -> None:
 
 
 def _cmd_sessions(store: SessionStore) -> None:
+    """Print saved sessions as a table, most recently updated first."""
     summaries = store.list_sessions()
     if not summaries:
         print("(no sessions yet)")
         return
     print(f"{'ID':<20} {'Msgs':>5}  {'Updated':<20} First message")
-    print("─" * 90)
+    print("─" * SESSIONS_TABLE_WIDTH)
     for s in summaries:
         updated = s.updated_at.strftime("%Y-%m-%d %H:%M:%S")
         print(f"{s.id:<20} {s.message_count:>5}  {updated:<20} {s.first_user_message}")
+
+
+def _cmd_show(
+    session_id: str | None,
+    store: SessionStore,
+    current_session: Session,
+) -> None:
+    """Render a session to the terminal so the user can review its contents.
+
+    Read-only: doesn't load into the transcript, doesn't change state. To keep
+    chatting from a past session, use /resume.
+    """
+    target_id = session_id or current_session.id
+    try:
+        messages = store.load(target_id)
+    except FileNotFoundError as e:
+        print(f"[!] {e}")
+        return
+
+    print(f"\n─── Session {target_id} ({len(messages)} messages) ───\n")
+
+    if not messages:
+        print("(empty session)\n")
+        return
+
+    for msg in messages:
+        _render_message_for_show(msg)
+
+    print(SEPARATOR)
 
 
 def _cmd_resume(
@@ -373,34 +475,6 @@ def _cmd_resume(
     print()
     return new_session_handle
 
-def _cmd_show(
-    session_id: str | None,
-    store: SessionStore,
-    current_session: Session,
-) -> None:
-    """Render a session to the terminal so the user can review its contents.
-
-    Read-only: doesn't load into the transcript, doesn't change state. To keep
-    chatting from a past session, use /resume.
-    """
-    target_id = session_id or current_session.id
-    try:
-        messages = store.load(target_id)
-    except FileNotFoundError as e:
-        print(f"[!] {e}")
-        return
-
-    print(f"\n─── Session {target_id} ({len(messages)} messages) ───\n")
-
-    if not messages:
-        print("(empty session)\n")
-        return
-
-    for msg in messages:
-        _render_message_for_show(msg)
-
-    print(SEPARATOR)
-
 
 def _cmd_new(store: SessionStore, agent: Agent) -> Session:
     """End the current session and create a new one."""
@@ -409,6 +483,9 @@ def _cmd_new(store: SessionStore, agent: Agent) -> Session:
     agent.set_on_message(new_session.append)
     print(f"[New session started: {new_session.id}]\n")
     return new_session
+
+
+# ---------- run modes ----------
 
 
 def run_repl(
@@ -521,39 +598,11 @@ def run_one_shot(harness: AgentHarness, prompt: str) -> int:
     had_error = False
 
     for event in harness.chat(prompt):
-        match event.type:
-            case "loading":
-                pass
-
-            case "thought":
-                for line in event.text.splitlines():
-                    print(f"  💭 {line}", file=sys.stderr, flush=True)
-
-            case "assistant_text":
-                final_texts.append(event.text)
-
-            case "tool_call_start":
-                args_str = _format_args(event.arguments)
-                print(
-                    f"  → {event.tool_name}({args_str})",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-            case "tool_call_end":
-                mark = "✓" if event.ok else "✗"
-                print(
-                    f"  {mark} {event.tool_name}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-            case "agent_error":
-                print(f"[!] {event.message}", file=sys.stderr, flush=True)
-                had_error = True
-
-            case "agent_finish":
-                pass
+        _render_one_shot_event(event)
+        if event.type == "assistant_text":
+            final_texts.append(event.text)
+        elif event.type == "agent_error":
+            had_error = True
 
     if final_texts:
         print(final_texts[-1], flush=True)
@@ -561,17 +610,7 @@ def run_one_shot(harness: AgentHarness, prompt: str) -> int:
     return 1 if had_error else 0
 
 
-def _pick_ask(prompt: str | None) -> Callable[[str], Decision]:
-    """Choose how commands that need approval are handled in this run mode.
-
-    One-shot (a prompt was given): refuse without asking, since no person may
-    be there and stdin may be a pipe. REPL: ask in the terminal. The test is
-    the same truthiness check as `if args.prompt:` in main, so an empty prompt
-    picks the same mode in both places.
-    """
-    if prompt:
-        return deny_non_interactive
-    return ask_in_terminal
+# ---------- entry point ----------
 
 
 def main() -> None:
