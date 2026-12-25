@@ -10,11 +10,11 @@
 |---|---|---|---|---|
 | 0 | `chore/add-claude-md` | Chuẩn bị | 0.5h | ☑ |
 | 1 | `fix/transcript-integrity` | #1, #1b, #7 | 4–6h | ☑ |
-| 2 | `fix/bash-process-tree` | #2 | 6–10h | ☐ |
+| 2 | `fix/bash-process-tree` | #2 (làm ở máy nhà) | 6–10h | ☐ |
 | 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ☑ |
-| 4 | `fix/read-edit-edges` (PR #9) + `fix/read-oversize-edges` | #3, #5, E, F (đã merge) · G, I, J, K, L (phần 2) | 4–6h + khoảng 4–5h | ◐ |
-| 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h | ☐ |
-| 6 | `fix/session-cli` | #6, #8 | 3–4h | ☐ |
+| 4 | `fix/read-edit-edges` (PR #9) + `fix/read-oversize-edges` (PR #10) | #3, #5, E, F · G, I, J, K, L | 4–6h + khoảng 4–5h | ☑ |
+| 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h (nên tính 10–14h, xem PR 5) | ☐ |
+| 6 | `fix/session-cli` | #6, #8 | 3–4h (thực tế khoảng 3 ngày) | ◐ code xong, chờ merge |
 | 7 | `chore/prompt-env-and-cleanup` | D, H | 2–3h | ☐ |
 | | | **Cộng** | **khoảng 28–40h**, cộng review thành **khoảng 35–50h** | |
 
@@ -32,7 +32,7 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 |---|---|---|---|
 | Q1 | ~~Lớp xin phép người dùng (human-in-the-loop) làm ngay đợt này, hay để sang giai đoạn nâng cấp?~~ **Đã chốt 2026-12-10:** làm luôn trong PR 3, theo kiểu allowlist (xem PR 3, phần B) | — | PR 3 |
 | Q2 | Throttle mặc định: giữ 10 RPM (an toàn với gói free) hay 0 (nhanh, dựa vào retry khi gặp 429)? | Giữ 10 và cho phép cấu hình | PR 5 |
-| Q3 | `/clear` sẽ tạo session mới như `/new`, hay chỉ ghi một dấu mốc vào file cũ? | Tạo session mới | PR 6 |
+| Q3 | ~~`/clear` sẽ tạo session mới như `/new`, hay chỉ ghi một dấu mốc vào file cũ?~~ **Đã chốt (PR 6):** cách A, `/clear` là `/new` (file mới, giữ file cũ, xoá plan) | — | PR 6 |
 | Q4 | `.tap-sessions` giữ trong repo hay chuyển ra `~/.tap/sessions/`? | Giữ nguyên, xem lại khi nâng cấp | sau đợt này |
 
 ---
@@ -65,6 +65,8 @@ Test: 162 → 199 (tất cả pass). `/resume` có 3 test mới trong `tests/tes
 ---
 
 ## PR 2 — Timeout của `bash` không kill được tiến trình con
+
+> Làm ở máy nhà.
 
 ### #2
 
@@ -201,7 +203,7 @@ Tìm ra khi viết test cho hai ca biên còn sót của #3, và khi rà lại t
 - **Ghi chú đã học được:**
   - `\n` có hai cách hiểu: dấu ngăn cách (`split`) và dấu kết thúc (POSIX, editor, `splitlines`). Đặc tả chọn cách hiểu thứ hai.
   - `split` không bao giờ trả về `[]`. `[""]` (một dòng rỗng) khác `[]` (không có dòng nào), và `[""]` là truthy. Với cách tách mới, cả `""` và `"\n"` đều cho `[""]`, nên `"\n"` được coi là file rỗng. Đây là ngoại lệ có chủ ý.
-  - Không dùng `splitlines()`, vì nó còn cắt dòng ở `\f`, ` `…, làm số dòng lệch so với editor. `rstrip("\n")` thì sửa quá tay: nó xoá luôn dòng rỗng thật, và test `real_empty_line` bắt được lỗi này.
+  - Không dùng `splitlines()`, vì nó còn cắt dòng ở `\f`, ` ` (Line Separator)…, làm số dòng lệch so với editor. `rstrip("\n")` thì sửa quá tay: nó xoá luôn dòng rỗng thật, và test `real_empty_line` bắt được lỗi này.
   - Đếm số test đỏ là chưa đủ, phải đọc **lý do** đỏ. Test 1c đỏ vì gõ nhầm `"uft-8"`, và lỗi gõ đó che mất lỗi thứ hai: fixture thiếu `\n` cuối, nên sau khi sửa chính tả, test sẽ xanh mà không kiểm được gì.
 
 #### I — Đếm ký tự ở biên `MAX_CHARS` lệch 1
@@ -226,12 +228,11 @@ Tìm ra khi viết test cho hai ca biên còn sót của #3, và khi rà lại t
 
 Test: 414 → 421 (sau G và I) → **425** (sau J, K, L; 3 xfail có chủ đích). Docstring/comment của `read.py`, `edit.py` và hai file test đã viết lại theo hiện trạng code; `tests/test_edit_tool.py` được chia lại theo nhóm.
 
-**Còn lại trước khi merge phần 2:**
+**Phần 2:**
 - [x] J, K, L
-- [ ] Dọn khoảng trắng thừa ở cuối dòng (`read.py`: dòng trống trong `_select_lines` và đoạn gọi `_select_lines`; `tests/test_read_tool.py`: ba dòng trống)
 - [x] CHANGELOG (thay đổi hành vi: `\n` cuối file, đếm ký tự chính xác, BOM, từ chối `edits: []`, lý do `duplicated`); README đồng bộ với code (số test, `read`/`edit`, `/config`, ý nghĩa tên)
-- [ ] Thử tay với Gemini thật: đọc file có một dòng rất dài (model có đọc tiếp bằng `offset=` không); edit `"aa"` trong `"aaa"` (model có thêm ngữ cảnh sau lỗi ambiguous không)
-- [ ] Commit, mở PR, merge
+- [x] Commit, mở PR, merge: PR #10, merge commit `8b80c09`
+- Chuyển sang PR 7, mục H: dọn khoảng trắng cuối dòng và thử tay `read`/`edit` với Gemini thật (2026-12-25 kiểm lại: `read.py` và `tests/test_read_tool.py` vẫn còn dòng có khoảng trắng thừa)
 
 ### Mở rộng — phát hiện khi rà lại `read`/`edit`, có thể sửa ở PR khác
 
@@ -249,6 +250,11 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 ---
 
 ## PR 5 — Độ bền của provider
+
+> **Rút kinh nghiệm từ PR 6, áp dụng trước khi bắt đầu:**
+> - Đóng băng phạm vi ở #9, #10, #11. Lỗi mới tìm thấy thì ghi vào danh sách nâng cấp, không sửa luôn.
+> - Dùng hết 1.5 lần ước lượng thì dừng lại so phạm vi với kế hoạch.
+> - Ước lượng thực tế khoảng 10–14h, không phải 6–8h.
 
 ### #9 — Thông báo lỗi lọt vào transcript như lời của model
 - **Bất biến:** *transcript chỉ chứa những gì model thực sự nói và những gì tool thực sự trả về.*
@@ -292,23 +298,36 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 
 ## PR 6 — Session và CLI
 
-### #6 — `/clear` không tạo file session mới, plan không được reset
-- **Bất biến:** *nội dung `/resume` nạp lại phải đúng bằng transcript lúc thoát.*
-- **Nơi xảy ra:** [`cli.py:426-429`](../src/tap/cli.py#L426-L429); `/new` và `/resume` cũng không đụng tới `plan_state`.
-- **Bằng chứng:** chat "BEFORE CLEAR", rồi `/clear`, rồi chat "after clear". Khi resume, cả hai message đều quay lại.
-- **Gợi ý:** theo Q3; thêm `PlanState.clear()` và gọi nó ở `/clear`, `/new` và `/resume`.
-- [ ] Test → sửa
-- **Ghi chú đã học được:**
+**Bất biến được giữ:**
+- Mỗi session là một file riêng, không bao giờ bị dùng lại; ID chỉ trỏ được vào thư mục session.
+- Sau `/resume X`, `plan_state` là plan ở cuối X; sau `/clear` hoặc `/new`, plan rỗng, và vẫn là đúng object PlanTool đang giữ.
 
-### #8 — Session ID trùng trong cùng một giây, và không kiểm ID
-- **Nơi xảy ra:** [`storage.py:429-446`](../src/tap/storage.py#L429-L446).
-- **Bằng chứng:**
-  - Gọi `new_session()` hai lần liên tiếp cho ra cùng ID và cùng file. Chạy `tap "..."` hai lần trong một script là dính.
-  - `store.load("../evil")` đọc được file nằm **ngoài** thư mục session (path traversal).
-- **Khái niệm:** va chạm ID (bài toán ngày sinh — tính thử với hậu tố 4 ký tự hex thì xác suất trùng là bao nhiêu); mode `"x"` khi mở file (tạo mới, báo lỗi nếu đã tồn tại); kiểm đầu vào bằng regex.
-- **Gợi ý:** ID dạng `YYYYMMDD-HHMMSS-<hex ngẫu nhiên>`, vẫn sắp xếp đúng theo thời gian; tạo file bằng `open(path, "x")`; kiểm ID bằng regex trong `load` và `open_existing`; bỏ `sleep(1.1)` trong [`tests/test_storage.py:86`](../tests/test_storage.py#L86).
-- [ ] Test → sửa
-- **Ghi chú đã học được:**
+**Đã làm:**
+
+| Phần | Trước | Sau | Commit |
+|---|---|---|---|
+| #8 ID session | ID theo giây (`YYYYMMDD-HHMMSS`): hai lần `new_session()` liền nhau ra cùng file; `load("../evil")` đọc được file ngoài thư mục | ID ngẫu nhiên `secrets.token_hex(5)` (10 hex); tạo file bằng `touch(exist_ok=False)`, trùng thì rút lại, tối đa `MAX_ID_ATTEMPTS = 10` lần rồi `RuntimeError`; `/sessions` sắp theo mtime; `load`/`open_existing` chỉ nhận ID khớp `[0-9a-f]{10}` (`fullmatch`), sai thì `ValueError`. Bỏ hẳn ID timestamp cũ (các file cũ đã xoá); bỏ `sleep(1.1)` trong test | `9d71559`, `34a1e41` |
+| Báo lỗi ID trong CLI | `/resume`, `/show` chỉ bắt `FileNotFoundError`; `ValueError` từ bước kiểm ID mới sẽ làm REPL sập | Bắt `ValueError` và `FileNotFoundError`, in lỗi kèm gợi ý `/sessions`; `/resume` thất bại không đổi agent, file đích, plan | `9945c0b` |
+| Tên lệnh | `startswith("/show")` khớp cả `/showabc`, `/resumex` | So **nguyên** từ đầu tiên của dòng bằng `==`; tên lạ báo `Unknown command` | `9945c0b` |
+| #6 `/clear` | Chỉ xoá transcript trong RAM rồi ghi tiếp vào file cũ, nên `/resume` mang lại cả phần "đã xoá"; plan không reset | Theo Q3: `/clear` là `/new`. `_cmd_new` gọi `store.new_session()` **trước** (nếu nó ném `RuntimeError` thì chưa gì bị reset), rồi `agent.reset()`, `PlanState.clear()` (sửa tại chỗ) | `9945c0b` |
+| Plan khi `/resume` | Giữ plan của session đang mở | Chọn **dựng lại** plan từ transcript thay vì chỉ xoá plan: `plan_steps_from_messages` lấy steps của lần `update_plan` thành công cuối, ghép kết quả theo vị trí `j = i + 1 + k`; gọi **sau** `cancel_pending_tool_calls()` | `9945c0b` |
+
+Cùng PR: `cli.py` được chia thành các mục (`735d165`, không đổi hành vi); `HELP_TEXT`, README và docstring của `cli.py` viết lại theo hiện trạng.
+
+Test: 425 → **470** (3 xfail có chủ đích). `tests/test_plan.py` có 27 test cho `plan_steps_from_messages` và `PlanState`; `tests/test_cli.py` thêm mục 7 (ID sai), 8 (tên lệnh), 9 (plan và session mới).
+
+**Học được (ngắn):**
+- Ghép theo vị trí phải kiểm biên cho **mọi** chỉ số: `j >= len` bị bỏ sót khi một call khác tên đứng trước ở cuối transcript (IndexError), vì call đó bị bỏ qua theo tên trước khi tới chỗ kiểm biên.
+- Hàm đúng (bổ đề) chưa đủ: test ở tầng CLI kiểm việc **gọi** nó đúng chỗ, đúng object. Xoá dòng `set_steps` mà suite vẫn xanh là phản ví dụ.
+- Giá trị đặt sẵn trước khi chạy lệnh phải khác kết quả kỳ vọng, và tốt nhất mỗi cách sai cho một giá trị riêng (P3 trong test call chưa trả lời).
+- Test chỉ kiểm "có dòng X" không bắt được "có thêm dòng sai": thiếu `continue` sau `/clear` làm lệnh rơi xuống `Unknown command` mà test vẫn xanh, nên phải thêm assert phủ định.
+- `(x)` không phải tuple, `(x,)` mới là; pydantic duyệt một BaseModel ra các cặp `(tên, giá trị)`.
+- Truyền object vào hàm là truyền chính nó: `clear()` phải sửa tại chỗ; gán `plan_state = PlanState()` trong hàm chỉ đổi tên cục bộ.
+- Git: thay đổi chưa commit nằm ở thư mục làm việc, không thuộc nhánh nào; `pull --ff-only` từ chối khi sẽ ghi đè file đang sửa.
+
+**Còn lại:**
+- [ ] Thử tay: `/showabc`, `/resumex`, `/show`, `/show <id>`, `/clear` rồi `/resume <id cũ>`, `/plan` sau `/resume`
+- [ ] Merge `main` (PR #11 bỏ `TAP_LANGUAGE`), cập nhật số test trong README, push, mở PR
 
 ---
 
@@ -321,6 +340,8 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 - [ ] Test → sửa
 
 ### H — Việc vặt
+- [ ] Dọn khoảng trắng cuối dòng còn sót từ PR 4 (`tools/read.py`, `tests/test_read_tool.py`)
+- [ ] Thử tay `read`/`edit` với Gemini thật (còn từ PR 4): đọc file có một dòng rất dài (model có đọc tiếp bằng `offset=` không); edit `"aa"` trong `"aaa"` (model có thêm ngữ cảnh sau lỗi ambiguous không)
 - [ ] Chuyển `pytest` từ `dependencies` sang nhóm `dev` trong `pyproject.toml`
 - [ ] Khai báo `python-dotenv` và `httpx`, vì code import trực tiếp
 - [ ] Dọn chuỗi tiếng Việt còn sót: `tools/plan.py:62`, `tools/_paths.py:47`, và comment trong một số file test
@@ -351,6 +372,14 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 - Streaming: đổi Protocol của provider để trả về delta
 - Lưu plan vào session
 - Provider thứ hai (OpenAI hoặc Anthropic)
+- Dispatch lệnh slash bằng bảng tra (dict tên lệnh → hàm) thay cho chuỗi `if` trong `run_repl` ([`cli.py`](../src/tap/cli.py)): tách `name, arg` một lần, tra bảng; bí danh là hai khoá cùng trỏ một hàm; sinh `HELP_TEXT` từ bảng và thêm test "help khớp bảng". Cần một object ngữ cảnh chung (agent, store, current_session, plan_state, settings) và quy ước trả về để `/exit` thoát vòng lặp, vì các hàm lệnh hiện nhận tham số khác nhau và một số đổi `current_session`. PR 6 chọn cách nhỏ hơn (so từ đầu tiên của dòng bằng `==`) để sửa bug `startswith` (`/showabc`, `/resumex`) mà không kéo PR sửa lỗi thành refactor
+- Lệnh lạ gần giống lệnh thật: gợi ý "Did you mean …?" (ví dụ `/showabc` → `/show`)
+- Cách xem ID để `/resume` thuận tiện hơn (hiện phải gõ `/sessions` rồi chép ID 10 hex)
+- `list_sessions` liệt kê mọi file `*.jsonl`, kể cả file có tên mà `/resume` từ chối (không phải 10 hex): lọc theo `SESSION_ID_PATTERN` hoặc đánh dấu
+- Dọn mã kế hoạch "bug #1"/"bug #7" còn trong comment: `agent.py`, `tests/test_agent.py`, `tests/test_gemini_parse.py`, `tests/test_harness.py`
+- Rà lại câu báo lỗi của `storage.py` và `cli.py` cho thống nhất
+- Cân nhắc ID 16 hex thay cho 10 (10 hex = 40 bit; tính xác suất trùng theo bài toán ngày sinh với số session dự kiến)
+- `tests/test_cli.py`: tách phần dựng X/Y/agent lặp lại ở 6 test `/resume` thành helper `_resume_setup`
 
 ---
 
@@ -369,3 +398,7 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 | 2026-12-18 | công ty | PR 4: F (`atomic_write` + test, dùng trong `write`/`edit`), E (mô tả và description của `edit`); viết test cho #5 (helper `_count_occurrences`) và #3, commit `wip` khi hết giờ | Thứ tự `flush` → `fsync` → đóng → `os.replace`; `newline=""` tắt dịch xuống dòng; `except BaseException` để dọn file tạm cả khi Ctrl+C |
 | 2026-12-19→20 | nhà | PR 4: nối `_count_occurrences` vào `apply_edits`, kiểm `empty_old` trước `no_operation`, helper raise với `sub` rỗng; `line_len` + hint OVERSIZE; dọn docstring/comment/khoảng trắng; Smart App Control chặn `pytest.exe` nên chạy `uv run python -m pytest` | `find("")` vẫn dừng, nên lý do raise là "không trả số vô nghĩa"; `Ellipsis` truthy; cắt chuỗi làm mất thông tin nên phải mang theo trong `Selection`; fixture phải làm các đáp án sai khác đáp án đúng |
 | 2026-12-21 | công ty | PR #9 đã merge (`ff86b45`). PR 4 phần 2 trên `fix/read-oversize-edges`: G (`_split_lines`), I (đếm ký tự chính xác ở biên); 7 test mới; viết lại docstring/comment của `read.py` và file test; rà lại `read`/`edit`, tìm ra J, K, L và M1–M4 | `\n` là dấu ngăn cách hay dấu kết thúc; `[""]` khác `[]`; `+1` là cận trên chứ không phải giá trị chính xác; bất biến vòng lặp; test đỏ phải đỏ đúng lý do; số dòng lệch sau khi sửa file |
+| 2026-12-21 | công ty | PR 4 phần 2 merge (PR #10, `8b80c09`) | — |
+| 2026-12-22 | công ty | PR 6: #8 ở `storage.py` (ID ngẫu nhiên, không dùng lại file, kiểm ID); chia `cli.py` thành các mục; 2 commit `9d71559`, `735d165` | Bài toán ngày sinh cho va chạm ID; `touch(exist_ok=False)` tạo-hoặc-báo-lỗi trong một bước; `fullmatch` thay cho `match`/`$` |
+| 2026-12-23→24 | công ty | PR 6: CLI báo lỗi ID; so tên lệnh nguyên từ; chọn hướng dựng lại plan khi `/resume` (`plan_steps_from_messages`, 27 test); tìm ra IndexError khi call khác tên đứng cuối transcript; `PlanState.clear`, `/clear` = `/new` | Ghép theo vị trí và kiểm biên cho mọi chỉ số; sửa tại chỗ khi object được dùng chung |
+| 2026-12-25 | công ty | PR 6: 6 test CLI (470 test), phát hiện thiếu `continue` sau `/clear`; `HELP_TEXT`, README, docstring `cli.py`; 3 commit `34a1e41`, `9945c0b`, `94085e7`. Ước lượng 3–4h, thực tế 3 ngày: thêm hướng dựng lại plan, lỗi mới tìm thấy giữa chừng, và refactor | Test tầng CLI kiểm việc nối, không chỉ hàm; giá trị đặt sẵn phải khác kỳ vọng; assert phủ định; `(x,)` mới là tuple; thay đổi chưa commit không thuộc nhánh nào |
