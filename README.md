@@ -6,7 +6,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 
 The name follows the agent loop the project grew from: **T**hink (the model reasons about the task), **A**ct (it calls a tool), **P**erceive (the tool's result goes back to the model), and repeat until the task is done.
 
-**Python 3.12+ · Gemini · 425 tests (no API key required to run them)**
+**Python 3.12+ · Gemini · 469 tests (no API key required to run them)**
 
 ## Features
 
@@ -32,11 +32,10 @@ The name follows the agent loop the project grew from: **T**hink (the model reas
 | `/help` | Show the command list |
 | `/config` | Show each setting's effective value and where it comes from |
 | `/plan` | View the current plan (from `update_plan`) |
-| `/clear` | Reset the current session's transcript (the file itself isn't deleted) |
 | `/sessions` | List saved sessions |
 | `/show [id]` | Review a session's content (defaults to the current one) |
-| `/resume <id>` | Load a past session and keep chatting in it |
-| `/new` | End the current session and start a new one |
+| `/resume <id>` | Load a past session and keep chatting in it; its plan is restored |
+| `/clear`, `/new` | Start a new session with an empty plan. The old session stays saved, so `/resume <id>` can reopen it |
 | `/exit`, `/quit` | Exit tap |
 
 ## Design notes

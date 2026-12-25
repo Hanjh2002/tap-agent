@@ -1,26 +1,35 @@
-"""CLI entry point — orchestrate config -> provider -> agent + harness + session.
+"""CLI entry point: load settings, wire provider -> tools -> agent -> harness,
+then run the REPL or a one-shot prompt.
 
-- Wire AgentHarness (instead of calling the Agent directly)
-- Wire up SessionStore; each tap run = one new session
-- Slash commands: /help, /exit, /config, /plan, /clear, /sessions, /show, /resume, /new
-- Pass project_root to the tools (Path.cwd()) + prompt (reads AGENTS.md)
+- Settings: env var > .env > default; a missing API key is asked for once.
+- Wiring: project_root is Path.cwd(); tools are confined to it, and the system
+  prompt reads its AGENTS.md. The harness runs every tool call through the
+  permission layer with the `ask` policy of the run mode (_pick_ask).
+- Sessions: each tap run starts a new session file. In the REPL, /clear and
+  /new start another one and /resume switches to a saved one; the current
+  session is the file new messages are appended to.
+- Plan: one PlanState is shared by PlanTool (writes) and the CLI (/plan reads).
+  It is not saved with the session, so /resume rebuilds it from the loaded
+  messages and /clear and /new empty it.
+- Run modes: the REPL prints events to stdout; one-shot sends tool activity to
+  stderr and only the final answer to stdout, so it can be piped.
+
+The file is grouped into sections marked `# ---------- name ----------`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import argparse
 import os
 import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import truststore
 
 # Must run before importing modules that may build SSL contexts (google-genai/httpx):
 # use the OS certificate store so TLS works behind proxies with a custom CA.
 truststore.inject_into_ssl()
-
-from pathlib import Path
 
 from dotenv import dotenv_values
 from pydantic import ValidationError
@@ -29,22 +38,26 @@ from tap.agent import Agent
 from tap.config import ENV_FILE, Settings, thinking_budget_from_level
 from tap.events import AgentEvent
 from tap.harness import AgentHarness
+from tap.permissions import (
+    Decision,
+    ask_in_terminal,
+    deny_non_interactive,
+    make_permission_executor,
+)
 from tap.prompt import build_system_prompt
 from tap.providers.gemini import GeminiProvider
 from tap.skills import load_skills, skill_roots
 from tap.storage import Session, SessionStore
-from tap.permissions import (
-    ask_in_terminal, 
-    make_permission_executor, 
-    deny_non_interactive,
-    Decision
-)
 from tap.tools.bash import BashTool
 from tap.tools.edit import EditTool
-from tap.tools.plan import PlanState, PlanTool
+from tap.tools.plan import PlanState, PlanTool, plan_steps_from_messages
 from tap.tools.read import ReadTool
 from tap.tools.registry import ToolRegistry
 from tap.tools.write import WriteTool
+
+
+# ---------- constants and module state ----------
+
 
 SEPARATOR = "─" * 50
 DEFAULT_MODEL = Settings.model_fields["tap_model"].default
@@ -54,15 +67,24 @@ HELP_TEXT = """Slash commands:
   /exit, /quit       — exit tap
   /config            — show the current configuration and where each value comes from
   /plan              — view the current plan
-  /clear             — reset the current session transcript (does not delete the file)
   /sessions          — list saved sessions
   /show [id]         — review session content (default: current session)
-  /resume <id>       — load an older session and continue
-  /new               — end the current session and start a new one
+  /resume <id>       — load a saved session and continue in it; its plan is restored
+  /clear, /new       — start a new session with an empty plan (the old one stays
+                       saved, so /resume <id> can reopen it)
 """
+
+# /show prints at most this many lines of each tool output.
+TOOL_OUTPUT_MAX_LINES = 20
+
+# Width of the rule under the /sessions table header.
+SESSIONS_TABLE_WIDTH = 90
 
 # Env vars whose value the user typed in at a prompt this run (not from env/.env).
 _ENTERED_THIS_SESSION: set[str] = set()
+
+
+# ---------- settings: prompts and loading ----------
 
 
 def _prompt_for_key() -> None:
@@ -150,6 +172,22 @@ def load_settings() -> Settings:
     return settings
 
 
+# ---------- wiring: approval policy, agent and harness ----------
+
+
+def _pick_ask(prompt: str | None) -> Callable[[str], Decision]:
+    """Choose how commands that need approval are handled in this run mode.
+
+    One-shot (a prompt was given): refuse without asking, since no person may
+    be there and stdin may be a pipe. REPL: ask in the terminal. The test is
+    the same truthiness check as `if args.prompt:` in main, so an empty prompt
+    picks the same mode in both places.
+    """
+    if prompt:
+        return deny_non_interactive
+    return ask_in_terminal
+
+
 def build_agent_and_harness(
     session: Session,
     project_root: Path,
@@ -163,7 +201,8 @@ def build_agent_and_harness(
     (see _pick_ask), and the harness runs tools through
     make_permission_executor with it.
     Returns (agent, harness, plan_state) — the CLI needs the agent to load a past
-    session on /resume, and plan_state to render /plan.
+    session on /resume, and plan_state to render /plan, rebuild it on /resume
+    and empty it on /clear and /new.
     """
 
     if settings is None:
@@ -177,6 +216,8 @@ def build_agent_and_harness(
     roots = skill_roots(project_root)
     skills = load_skills(roots)
 
+    # The only PlanState of this run: PlanTool writes to it and the CLI gets the
+    # same object back, so commands must change it in place, never replace it.
     plan_state = PlanState()
     tools = [
         # Only read is widened to the skill roots; write/edit are path-checked against
@@ -208,6 +249,9 @@ def build_agent_and_harness(
     return agent, harness, plan_state
 
 
+# ---------- rendering: events and stored messages ----------
+
+
 def _format_args(args: dict) -> str:
     """Format arguments concisely for CLI display."""
     if not args:
@@ -223,40 +267,6 @@ def _format_args(args: dict) -> str:
             parts.append(f"{k}={v}")
     return ", ".join(parts)
 
-
-def _render_message_for_show(msg) -> None:
-    """Format one message for /show. Truncate tool output for brevity."""
-    TOOL_OUTPUT_MAX_LINES = 20
-
-    if msg.role == "user":
-        print("💬 user")
-        for line in msg.content.splitlines() or [""]:
-            print(f"  {line}")
-        print()
-
-    elif msg.role == "assistant":
-        # Assistant may have text, tool_calls, or both
-        if msg.text:
-            print("🤖 assistant")
-            for line in msg.text.splitlines():
-                print(f"  {line}")
-            print()
-        for call in msg.tool_calls:
-            args_str = _format_args(call.arguments)
-            print("🤖 assistant → tool_call")
-            print(f"  {call.name}({args_str})")
-            print()
-
-    elif msg.role == "tool":
-        mark = "✓" if msg.ok else "✗"
-        print(f"🔧 tool: {msg.name} {mark}")
-        lines = msg.content.splitlines()
-        for line in lines[:TOOL_OUTPUT_MAX_LINES]:
-            print(f"  {line}")
-        if len(lines) > TOOL_OUTPUT_MAX_LINES:
-            remaining = len(lines) - TOOL_OUTPUT_MAX_LINES
-            print(f"  ... ({remaining} more lines, open the JSONL file to view the full output)")
-        print()
 
 def _render_repl_event(event: AgentEvent) -> None:
     """Render an event to stdout for REPL mode."""
@@ -290,6 +300,82 @@ def _render_repl_event(event: AgentEvent) -> None:
             print(SEPARATOR, flush=True)
 
 
+def _render_one_shot_event(event: AgentEvent) -> None:
+    """Render an event to stderr for one-shot mode.
+
+    stdout is kept for the final answer only (run_one_shot prints it at the end),
+    so piping `tap "..."` into another program gets just that text.
+    """
+    match event.type:
+        case "loading":
+            pass
+
+        case "thought":
+            for line in event.text.splitlines():
+                print(f"  💭 {line}", file=sys.stderr, flush=True)
+
+        case "assistant_text":
+            pass  # collected by run_one_shot, printed once at the end
+
+        case "tool_call_start":
+            args_str = _format_args(event.arguments)
+            print(
+                f"  → {event.tool_name}({args_str})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        case "tool_call_end":
+            mark = "✓" if event.ok else "✗"
+            print(
+                f"  {mark} {event.tool_name}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        case "agent_error":
+            print(f"[!] {event.message}", file=sys.stderr, flush=True)
+
+        case "agent_finish":
+            pass
+
+
+def _render_message_for_show(msg) -> None:
+    """Format one message for /show. Truncate tool output for brevity."""
+    if msg.role == "user":
+        print("💬 user")
+        for line in msg.content.splitlines() or [""]:
+            print(f"  {line}")
+        print()
+
+    elif msg.role == "assistant":
+        # Assistant may have text, tool_calls, or both
+        if msg.text:
+            print("🤖 assistant")
+            for line in msg.text.splitlines():
+                print(f"  {line}")
+            print()
+        for call in msg.tool_calls:
+            args_str = _format_args(call.arguments)
+            print("🤖 assistant → tool_call")
+            print(f"  {call.name}({args_str})")
+            print()
+
+    elif msg.role == "tool":
+        mark = "✓" if msg.ok else "✗"
+        print(f"🔧 tool: {msg.name} {mark}")
+        lines = msg.content.splitlines()
+        for line in lines[:TOOL_OUTPUT_MAX_LINES]:
+            print(f"  {line}")
+        if len(lines) > TOOL_OUTPUT_MAX_LINES:
+            remaining = len(lines) - TOOL_OUTPUT_MAX_LINES
+            print(f"  ... ({remaining} more lines, open the JSONL file to view the full output)")
+        print()
+
+
+# ---------- slash commands (in /help order) ----------
+
+
 def _cmd_config(settings: Settings) -> None:
     """Print each setting's effective value and where it comes from (read-only)."""
     env_file = Path.cwd() / ENV_FILE
@@ -305,51 +391,17 @@ def _cmd_config(settings: Settings) -> None:
 
 
 def _cmd_sessions(store: SessionStore) -> None:
+    """Print saved sessions as a table, most recently updated first."""
     summaries = store.list_sessions()
     if not summaries:
         print("(no sessions yet)")
         return
     print(f"{'ID':<20} {'Msgs':>5}  {'Updated':<20} First message")
-    print("─" * 90)
+    print("─" * SESSIONS_TABLE_WIDTH)
     for s in summaries:
         updated = s.updated_at.strftime("%Y-%m-%d %H:%M:%S")
         print(f"{s.id:<20} {s.message_count:>5}  {updated:<20} {s.first_user_message}")
 
-
-def _cmd_resume(
-    session_id: str,
-    store: SessionStore,
-    agent: Agent,
-) -> Session | None:
-    """Load a past session into the agent and keep appending to the same file.
-
-    If the file ends mid-turn (tool calls without results), the missing results
-    are added as "cancelled" and written to that file, so the next request is
-    valid. Returns the Session handle for that file, or None if it does not exist.
-    """
-    try:
-        messages = store.load(session_id)
-        new_session_handle = store.open_existing(session_id)
-    except FileNotFoundError as e:
-        print(f"[!] {e}")
-        return None
-
-    agent.load_messages(messages)
-    agent.set_on_message(new_session_handle.append)
-    # The file may end mid-turn: if tap was killed while a tool ran (terminal
-    # closed, machine off), the harness's `finally` never ran, so some tool calls
-    # have no result and the next request would be rejected (bug #7).
-    # Order matters: repair AFTER set_on_message, so the results are written to
-    # this file. Before it, they would go to the previous session's file and this
-    # one would stay broken (test_resume_writes_repair_to_resumed_file_not_previous_session).
-    agent.cancel_pending_tool_calls()
-    repaired = len(agent.messages) - len(messages)
-
-    print(f"[Resumed session {session_id} — {len(messages)} messages loaded]")
-    if repaired:
-        print(f"[Repaired {repaired} unanswered tool call(s): marked as cancelled]")
-    print()
-    return new_session_handle
 
 def _cmd_show(
     session_id: str | None,
@@ -359,13 +411,26 @@ def _cmd_show(
     """Render a session to the terminal so the user can review its contents.
 
     Read-only: doesn't load into the transcript, doesn't change state. To keep
-    chatting from a past session, use /resume.
+    chatting from a past session, use /resume. A malformed ID or a missing
+    session prints an error instead of raising.
     """
     target_id = session_id or current_session.id
+    # ValueError: malformed ID; FileNotFoundError: well-formed ID, no such file.
+    # Each handler must return: an except block does not end the function, and
+    # running on would read `messages`, which load never got to assign.
     try:
         messages = store.load(target_id)
+    except ValueError as e:
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
+        return
     except FileNotFoundError as e:
-        print(f"[!] {e}")
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
         return
 
     print(f"\n─── Session {target_id} ({len(messages)} messages) ───\n")
@@ -380,13 +445,80 @@ def _cmd_show(
     print(SEPARATOR)
 
 
-def _cmd_new(store: SessionStore, agent: Agent) -> Session:
-    """End the current session and create a new one."""
+def _cmd_resume(
+    session_id: str,
+    store: SessionStore,
+    agent: Agent,
+    plan_state: PlanState,
+) -> Session | None:
+    """Load a past session into the agent and keep appending to the same file.
+
+    If the file ends mid-turn (tool calls without results), the missing results
+    are added as "cancelled" and written to that file, so the next request is
+    valid. The plan is rebuilt from the loaded messages, so /plan shows the plan
+    of this session, not the one open before. Returns the Session handle for
+    that file, or None if the ID is malformed or no such session exists; then an
+    error is printed and the agent and plan are left as they were.
+    """
+    # ValueError: malformed ID; FileNotFoundError: well-formed ID, no such file.
+    # Each handler must return before load_messages, so a failed /resume leaves
+    # the agent's transcript, its on_message target and the plan unchanged.
+    try:
+        messages = store.load(session_id)
+        new_session_handle = store.open_existing(session_id)
+    except ValueError as e:
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
+        return None
+    except FileNotFoundError as e:
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
+        return None
+
+    agent.load_messages(messages)
+    agent.set_on_message(new_session_handle.append)
+    # The file may end mid-turn: if tap was killed while a tool ran (terminal
+    # closed, machine off), the harness's `finally` never ran, so some tool calls
+    # have no result and the next request would be rejected.
+    # Order matters: repair AFTER set_on_message, so the results are written to
+    # this file. Before it, they would go to the previous session's file and this
+    # one would stay broken (test_resume_writes_repair_to_resumed_file_not_previous_session).
+    agent.cancel_pending_tool_calls()
+    # PlanState is not saved with the session, so rebuild it from the transcript.
+    # A session without a successful update_plan gives an empty plan, which also
+    # drops the plan of the session open before.
+    plan_state.set_steps(plan_steps_from_messages(agent.messages))
+    # load_messages copied `messages`, so the repair grew only agent.messages and
+    # the difference is the number of results it added.
+    repaired = len(agent.messages) - len(messages)
+
+    print(f"[Resumed session {session_id} — {len(messages)} messages loaded]")
+    if repaired:
+        print(f"[Repaired {repaired} unanswered tool call(s): marked as cancelled]")
+    print()
+    return new_session_handle
+
+
+def _cmd_new(store: SessionStore, agent: Agent, plan_state: PlanState) -> Session:
+    """End the current session and start a new one, with an empty transcript and
+    an empty plan. Used by both /new and /clear; the old file is kept.
+
+    store.new_session() runs first because it can raise RuntimeError: if it
+    does, nothing has been reset yet, so the REPL keeps the old session as it was.
+    """
     new_session = store.new_session()
     agent.reset()
+    plan_state.clear()
     agent.set_on_message(new_session.append)
     print(f"[New session started: {new_session.id}]\n")
     return new_session
+
+
+# ---------- run modes ----------
 
 
 def run_repl(
@@ -397,7 +529,11 @@ def run_repl(
     plan_state: PlanState,
     settings: Settings,
 ) -> None:
-    """Interactive REPL mode with slash commands."""
+    """Interactive REPL mode with slash commands.
+
+    current_session is reassigned by /resume, /clear and /new, so it always
+    names the file the agent is appending to; /show with no ID shows that file.
+    """
     print("tap — mini coding agent")
     print(f"Session: {current_session.id}")
     print("/help for commands, /exit or Ctrl-D to quit.\n")
@@ -430,34 +566,37 @@ def run_repl(
             print(plan_state.render(), "\n")
             continue
 
-        if line == "/clear":
-            agent.reset()
-            print("[Reset the current session transcript]\n")
-            continue
-
         if line == "/sessions":
             _cmd_sessions(store)
             print()
             continue
 
-        if line.startswith("/resume"):
-            parts = line.split(maxsplit=1)
+        # Commands that take an argument: split first, then compare the whole first
+        # word. line.startswith("/show") would also match "/showabc" and run /show
+        # with no argument. parts[0] always exists: line is stripped and non-empty.
+        parts = line.split(maxsplit=1)
+        if parts[0] == "/resume":
             if len(parts) < 2:
                 print("Usage: /resume <session_id>\n")
                 continue
-            new_handle = _cmd_resume(parts[1].strip(), store, agent)
+            new_handle = _cmd_resume(parts[1].strip(), store, agent, plan_state)
             if new_handle is not None:
                 current_session = new_handle
             continue
-
-        if line.startswith("/show"):
-            parts = line.split(maxsplit=1)
+        if parts[0] == "/show":
             target_id = parts[1].strip() if len(parts) > 1 else None
             _cmd_show(target_id, store, current_session)
             continue
 
-        if line == "/new":
-            current_session = _cmd_new(store, agent)
+        # /clear is /new: both start a new session file and keep the old one, so
+        # /resume of the old session still loads what was said before.
+        # _cmd_new raises RuntimeError if no free session ID could be drawn; then
+        # current_session is not reassigned and the REPL goes on with the old one.
+        if line in {"/clear", "/new"}:
+            try:
+                current_session = _cmd_new(store, agent, plan_state)
+            except RuntimeError as e:
+                print(f"[!] {e}\n")
             continue
 
         if line.startswith("/"):
@@ -478,7 +617,9 @@ def run_repl(
         except KeyboardInterrupt:
             # Ctrl+C mid-run: cancel the current run, but do NOT exit tap.
             # The transcript keeps whatever was appended up to now (the session file
-            # is append-only, so it isn't corrupted); the user can type again right away.
+            # is append-only, so it isn't corrupted), and the harness's `finally` has
+            # already answered any unfinished tool calls as "cancelled", so the user
+            # can type again right away.
             print(
                 "\n[!] Cancelled the current run (Ctrl+C). Continue typing or use /exit to quit.",
                 flush=True,
@@ -499,39 +640,11 @@ def run_one_shot(harness: AgentHarness, prompt: str) -> int:
     had_error = False
 
     for event in harness.chat(prompt):
-        match event.type:
-            case "loading":
-                pass
-
-            case "thought":
-                for line in event.text.splitlines():
-                    print(f"  💭 {line}", file=sys.stderr, flush=True)
-
-            case "assistant_text":
-                final_texts.append(event.text)
-
-            case "tool_call_start":
-                args_str = _format_args(event.arguments)
-                print(
-                    f"  → {event.tool_name}({args_str})",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-            case "tool_call_end":
-                mark = "✓" if event.ok else "✗"
-                print(
-                    f"  {mark} {event.tool_name}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-            case "agent_error":
-                print(f"[!] {event.message}", file=sys.stderr, flush=True)
-                had_error = True
-
-            case "agent_finish":
-                pass
+        _render_one_shot_event(event)
+        if event.type == "assistant_text":
+            final_texts.append(event.text)
+        elif event.type == "agent_error":
+            had_error = True
 
     if final_texts:
         print(final_texts[-1], flush=True)
@@ -539,17 +652,7 @@ def run_one_shot(harness: AgentHarness, prompt: str) -> int:
     return 1 if had_error else 0
 
 
-def _pick_ask(prompt: str | None) -> Callable[[str], Decision]:
-    """Choose how commands that need approval are handled in this run mode.
-
-    One-shot (a prompt was given): refuse without asking, since no person may
-    be there and stdin may be a pipe. REPL: ask in the terminal. The test is
-    the same truthiness check as `if args.prompt:` in main, so an empty prompt
-    picks the same mode in both places.
-    """
-    if prompt:
-        return deny_non_interactive
-    return ask_in_terminal
+# ---------- entry point ----------
 
 
 def main() -> None:

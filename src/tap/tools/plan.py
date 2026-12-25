@@ -13,10 +13,12 @@ Design (like other agents' TodoWrite):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
+from tap.messages import Message, AssistantMessage, ToolResultMessage, ToolCall
 from tap.tools.base import BaseTool, ToolResult
 
 Status = Literal["pending", "in_progress", "done"]
@@ -56,6 +58,15 @@ class PlanState:
     def set_steps(self, steps: list[PlanStep]) -> None:
         self.steps = list(steps)
 
+    def clear(self) -> None:
+        """Empty the plan in place.
+
+        PlanTool and the CLI hold this same object, so it must be changed, not
+        replaced: `plan_state = PlanState()` in the CLI would only move the CLI's
+        name to a new object, and the tool would keep writing to the old one.
+        """
+        self.steps = []
+
     def render(self) -> str:
         """Render the checklist for the user to see in the CLI."""
         if not self.steps:
@@ -85,3 +96,54 @@ class PlanTool(BaseTool):
         self._state.set_steps(args.steps)
         # Return the rendered checklist to the model so it can confirm the current state.
         return ToolResult(output=self._state.render(), ok=True)
+
+
+def plan_steps_from_messages(messages: Sequence[Message]) -> list[PlanStep]:
+    """Rebuild the plan from a transcript: the steps PlanState held at its end.
+
+    PlanState lives only in memory and is not saved with the session, so /resume
+    rebuilds it from the loaded messages. PlanState changes only when update_plan
+    succeeds, and each success replaces the whole list, so the plan is the steps
+    of the last successful update_plan call, or empty if there is none.
+
+    A call counts only if its result exists and has ok=True. Results are found by
+    position, not by id: the results of an assistant message with k calls are the
+    k messages right after it, in call order, and older session files reuse ids.
+    Arguments that no longer validate are skipped, so a session file written
+    under an older schema cannot make /resume fail.
+    """
+    # Successful update_plan calls, in transcript order.
+    calls: list[ToolCall] = []
+
+    for i, msg in enumerate(messages):
+        if isinstance(msg, AssistantMessage) and msg.tool_calls:
+            # Number the calls over the whole tuple, before filtering by name:
+            # a call to another tool still takes its place among the results.
+            for k, tc in enumerate(msg.tool_calls):
+                # The result of call k is k messages after the first result.
+                j = i + 1 + k
+                if tc.name != "update_plan":
+                    continue
+                if j >= len(messages):
+                    break
+                result = messages[j]
+                # Not a result (for example a user turn): the session file was
+                # cut off before this call ran and was continued later.
+                if not isinstance(result, ToolResultMessage):
+                    continue
+                if not result.ok:
+                    continue
+
+                calls.append(tc)
+
+    # Validate with the same model the tool uses, so exactly the arguments the
+    # tool accepted count. Each success replaces the plan, as set_steps does.
+    current_steps: list[PlanStep] = []
+    for call in calls:
+        try:
+            parsed = UpdatePlanArgs.model_validate(call.arguments)
+            current_steps = parsed.steps
+        except ValidationError:
+            continue
+
+    return current_steps
