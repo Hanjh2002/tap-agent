@@ -1,9 +1,20 @@
-"""CLI entry point — orchestrate config -> provider -> agent + harness + session.
+"""CLI entry point: load settings, wire provider -> tools -> agent -> harness,
+then run the REPL or a one-shot prompt.
 
-- Wire AgentHarness (instead of calling the Agent directly)
-- Wire up SessionStore; each tap run = one new session
-- Slash commands: /help, /exit, /config, /plan, /clear, /sessions, /show, /resume, /new
-- Pass project_root to the tools (Path.cwd()) + prompt (reads AGENTS.md)
+- Settings: env var > .env > default; a missing API key is asked for once.
+- Wiring: project_root is Path.cwd(); tools are confined to it, and the system
+  prompt reads its AGENTS.md. The harness runs every tool call through the
+  permission layer with the `ask` policy of the run mode (_pick_ask).
+- Sessions: each tap run starts a new session file. In the REPL, /clear and
+  /new start another one and /resume switches to a saved one; the current
+  session is the file new messages are appended to.
+- Plan: one PlanState is shared by PlanTool (writes) and the CLI (/plan reads).
+  It is not saved with the session, so /resume rebuilds it from the loaded
+  messages and /clear and /new empty it.
+- Run modes: the REPL prints events to stdout; one-shot sends tool activity to
+  stderr and only the final answer to stdout, so it can be piped.
+
+The file is grouped into sections marked `# ---------- name ----------`.
 """
 
 from __future__ import annotations
@@ -39,7 +50,7 @@ from tap.skills import load_skills, skill_roots
 from tap.storage import Session, SessionStore
 from tap.tools.bash import BashTool
 from tap.tools.edit import EditTool
-from tap.tools.plan import PlanState, PlanTool
+from tap.tools.plan import PlanState, PlanTool, plan_steps_from_messages
 from tap.tools.read import ReadTool
 from tap.tools.registry import ToolRegistry
 from tap.tools.write import WriteTool
@@ -56,11 +67,11 @@ HELP_TEXT = """Slash commands:
   /exit, /quit       — exit tap
   /config            — show the current configuration and where each value comes from
   /plan              — view the current plan
-  /clear             — reset the current session transcript (does not delete the file)
   /sessions          — list saved sessions
   /show [id]         — review session content (default: current session)
-  /resume <id>       — load an older session and continue
-  /new               — end the current session and start a new one
+  /resume <id>       — load a saved session and continue in it; its plan is restored
+  /clear, /new       — start a new session with an empty plan (the old one stays
+                       saved, so /resume <id> can reopen it)
 """
 
 REPLY_LANGUAGE_CHOICES = {"1": "auto", "2": "vi", "3": "en"}
@@ -211,7 +222,8 @@ def build_agent_and_harness(
     (see _pick_ask), and the harness runs tools through
     make_permission_executor with it.
     Returns (agent, harness, plan_state) — the CLI needs the agent to load a past
-    session on /resume, and plan_state to render /plan.
+    session on /resume, and plan_state to render /plan, rebuild it on /resume
+    and empty it on /clear and /new.
     """
 
     if settings is None:
@@ -225,6 +237,8 @@ def build_agent_and_harness(
     roots = skill_roots(project_root)
     skills = load_skills(roots)
 
+    # The only PlanState of this run: PlanTool writes to it and the CLI gets the
+    # same object back, so commands must change it in place, never replace it.
     plan_state = PlanState()
     tools = [
         # Only read is widened to the skill roots; write/edit are path-checked against
@@ -419,13 +433,26 @@ def _cmd_show(
     """Render a session to the terminal so the user can review its contents.
 
     Read-only: doesn't load into the transcript, doesn't change state. To keep
-    chatting from a past session, use /resume.
+    chatting from a past session, use /resume. A malformed ID or a missing
+    session prints an error instead of raising.
     """
     target_id = session_id or current_session.id
+    # ValueError: malformed ID; FileNotFoundError: well-formed ID, no such file.
+    # Each handler must return: an except block does not end the function, and
+    # running on would read `messages`, which load never got to assign.
     try:
         messages = store.load(target_id)
+    except ValueError as e:
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
+        return
     except FileNotFoundError as e:
-        print(f"[!] {e}")
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
         return
 
     print(f"\n─── Session {target_id} ({len(messages)} messages) ───\n")
@@ -444,29 +471,51 @@ def _cmd_resume(
     session_id: str,
     store: SessionStore,
     agent: Agent,
+    plan_state: PlanState,
 ) -> Session | None:
     """Load a past session into the agent and keep appending to the same file.
 
     If the file ends mid-turn (tool calls without results), the missing results
     are added as "cancelled" and written to that file, so the next request is
-    valid. Returns the Session handle for that file, or None if it does not exist.
+    valid. The plan is rebuilt from the loaded messages, so /plan shows the plan
+    of this session, not the one open before. Returns the Session handle for
+    that file, or None if the ID is malformed or no such session exists; then an
+    error is printed and the agent and plan are left as they were.
     """
+    # ValueError: malformed ID; FileNotFoundError: well-formed ID, no such file.
+    # Each handler must return before load_messages, so a failed /resume leaves
+    # the agent's transcript, its on_message target and the plan unchanged.
     try:
         messages = store.load(session_id)
         new_session_handle = store.open_existing(session_id)
+    except ValueError as e:
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
+        return None
     except FileNotFoundError as e:
-        print(f"[!] {e}")
+        print(
+            f"[!] {e}"
+            "\nType '/sessions' to list saved sessions."
+        )
         return None
 
     agent.load_messages(messages)
     agent.set_on_message(new_session_handle.append)
     # The file may end mid-turn: if tap was killed while a tool ran (terminal
     # closed, machine off), the harness's `finally` never ran, so some tool calls
-    # have no result and the next request would be rejected (bug #7).
+    # have no result and the next request would be rejected.
     # Order matters: repair AFTER set_on_message, so the results are written to
     # this file. Before it, they would go to the previous session's file and this
     # one would stay broken (test_resume_writes_repair_to_resumed_file_not_previous_session).
     agent.cancel_pending_tool_calls()
+    # PlanState is not saved with the session, so rebuild it from the transcript.
+    # A session without a successful update_plan gives an empty plan, which also
+    # drops the plan of the session open before.
+    plan_state.set_steps(plan_steps_from_messages(agent.messages))
+    # load_messages copied `messages`, so the repair grew only agent.messages and
+    # the difference is the number of results it added.
     repaired = len(agent.messages) - len(messages)
 
     print(f"[Resumed session {session_id} — {len(messages)} messages loaded]")
@@ -476,10 +525,16 @@ def _cmd_resume(
     return new_session_handle
 
 
-def _cmd_new(store: SessionStore, agent: Agent) -> Session:
-    """End the current session and create a new one."""
+def _cmd_new(store: SessionStore, agent: Agent, plan_state: PlanState) -> Session:
+    """End the current session and start a new one, with an empty transcript and
+    an empty plan. Used by both /new and /clear; the old file is kept.
+
+    store.new_session() runs first because it can raise RuntimeError: if it
+    does, nothing has been reset yet, so the REPL keeps the old session as it was.
+    """
     new_session = store.new_session()
     agent.reset()
+    plan_state.clear()
     agent.set_on_message(new_session.append)
     print(f"[New session started: {new_session.id}]\n")
     return new_session
@@ -496,7 +551,11 @@ def run_repl(
     plan_state: PlanState,
     settings: Settings,
 ) -> None:
-    """Interactive REPL mode with slash commands."""
+    """Interactive REPL mode with slash commands.
+
+    current_session is reassigned by /resume, /clear and /new, so it always
+    names the file the agent is appending to; /show with no ID shows that file.
+    """
     print("tap — mini coding agent")
     print(f"Session: {current_session.id}")
     print("/help for commands, /exit or Ctrl-D to quit.\n")
@@ -529,34 +588,37 @@ def run_repl(
             print(plan_state.render(), "\n")
             continue
 
-        if line == "/clear":
-            agent.reset()
-            print("[Reset the current session transcript]\n")
-            continue
-
         if line == "/sessions":
             _cmd_sessions(store)
             print()
             continue
 
-        if line.startswith("/resume"):
-            parts = line.split(maxsplit=1)
+        # Commands that take an argument: split first, then compare the whole first
+        # word. line.startswith("/show") would also match "/showabc" and run /show
+        # with no argument. parts[0] always exists: line is stripped and non-empty.
+        parts = line.split(maxsplit=1)
+        if parts[0] == "/resume":
             if len(parts) < 2:
                 print("Usage: /resume <session_id>\n")
                 continue
-            new_handle = _cmd_resume(parts[1].strip(), store, agent)
+            new_handle = _cmd_resume(parts[1].strip(), store, agent, plan_state)
             if new_handle is not None:
                 current_session = new_handle
             continue
-
-        if line.startswith("/show"):
-            parts = line.split(maxsplit=1)
+        if parts[0] == "/show":
             target_id = parts[1].strip() if len(parts) > 1 else None
             _cmd_show(target_id, store, current_session)
             continue
 
-        if line == "/new":
-            current_session = _cmd_new(store, agent)
+        # /clear is /new: both start a new session file and keep the old one, so
+        # /resume of the old session still loads what was said before.
+        # _cmd_new raises RuntimeError if no free session ID could be drawn; then
+        # current_session is not reassigned and the REPL goes on with the old one.
+        if line in {"/clear", "/new"}:
+            try:
+                current_session = _cmd_new(store, agent, plan_state)
+            except RuntimeError as e:
+                print(f"[!] {e}\n")
             continue
 
         if line.startswith("/"):
@@ -577,7 +639,9 @@ def run_repl(
         except KeyboardInterrupt:
             # Ctrl+C mid-run: cancel the current run, but do NOT exit tap.
             # The transcript keeps whatever was appended up to now (the session file
-            # is append-only, so it isn't corrupted); the user can type again right away.
+            # is append-only, so it isn't corrupted), and the harness's `finally` has
+            # already answered any unfinished tool calls as "cancelled", so the user
+            # can type again right away.
             print(
                 "\n[!] Cancelled the current run (Ctrl+C). Continue typing or use /exit to quit.",
                 flush=True,
