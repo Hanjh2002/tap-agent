@@ -3,8 +3,6 @@
 Each session is one JSONL file in `session_dir`, named by a random ID of 10 hex
 characters:
     ./.tap-sessions/3f9a0c21be.jsonl   (default; override with --session-dir)
-Sessions created by older versions are named by timestamp (`20260811-152430.jsonl`);
-they are still listed and can be resumed.
 
 Each line is one Message serialized via pydantic. Append-only format:
 - Write each message as soon as it happens (don't wait for the session to end)
@@ -37,14 +35,14 @@ from tap.messages import (
 # wrong (for example a broken random source), not bad luck.
 MAX_ID_ATTEMPTS = 10
 
-# The only session IDs load and open_existing accept: 10 lowercase hex characters
-# (what new_session creates) or a timestamp like 20261215-143607 (sessions created
-# by older versions). The ID comes from the user and becomes part of a file path,
-# so anything else, such as "../x" or an absolute path, could read or write a file
-# outside the session directory. [0-9] instead of \d, because \d also matches
-# non-ASCII digits. Use with fullmatch: re.match would accept a longer string, and
-# a "$" anchor would still accept one trailing newline.
-SESSION_ID_PATTERN = re.compile(r"(?:[0-9a-f]{10}|[0-9]{8}-[0-9]{6})")
+# The only session IDs load and open_existing accept: exactly what new_session
+# creates, 10 lowercase hex characters. The ID comes from the user and becomes part
+# of a file path, so anything else, such as "../x" or an absolute path, could read
+# or write a file outside the session directory. The class is spelled out as
+# [0-9a-f]: \d would also match non-ASCII digits, and re.IGNORECASE would accept
+# uppercase IDs that new_session never writes. Use with fullmatch: re.match would
+# accept a longer string, and a "$" anchor would still accept one trailing newline.
+SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{10}")
 
 
 class SessionSummary(BaseModel):
@@ -225,6 +223,6 @@ class SessionStore:
         if SESSION_ID_PATTERN.fullmatch(session_id) is None:
             raise ValueError(
                 f"Invalid session ID {session_id!r}: expected 10 lowercase hex "
-                f"characters (like 3f9a0c21be) or a timestamp (like 20261215-143607)."
+                f"characters (like 3f9a0c21be)."
             )
         return self._dir / f"{session_id}.jsonl"

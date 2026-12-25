@@ -145,28 +145,11 @@ def test_load_skips_malformed_lines(tmp_path: Path) -> None:
 
 def test_load_missing_valid_id_raises_file_not_found(tmp_path: Path) -> None:
     """A well-formed ID with no file is "not found", not "malformed": the ID check
-    must not reject valid new-style IDs."""
+    must not reject valid IDs."""
     store = SessionStore(session_dir=tmp_path)
 
     with pytest.raises(FileNotFoundError, match="a1a1a1a1a1"):
         store.load("a1a1a1a1a1")
-
-
-def test_load_accepts_legacy_timestamp_id(tmp_path: Path) -> None:
-    """Sessions saved by older versions are named by timestamp; they must stay
-    loadable after the switch to random hex IDs."""
-    store = SessionStore(session_dir=tmp_path)
-    # Written by hand: new_session only creates hex IDs.
-    file = tmp_path / "20261215-143607.jsonl"
-    file.write_text(
-        UserMessage(content="old session").model_dump_json() + "\n",
-        encoding="utf-8",
-    )
-
-    loaded = store.load("20261215-143607")
-
-    assert len(loaded) == 1
-    assert loaded[0].content == "old session"
 
 
 # ---------- open_existing ----------
@@ -275,10 +258,14 @@ def test_load_rejects_absolute_path_id(tmp_path: Path) -> None:
     pytest.param("abcdef123", id="too-short"),
     pytest.param("abcdef12345", id="too-long"),
     pytest.param("/evil", id="drive-root"),
-    pytest.param("٢٠٢٦١٢١٥-١٤٣٦٠٧", id="non-ascii-digits"),
+    # Ten Arabic-Indic digits: a pattern written with \d would accept them.
+    pytest.param("٠١٢٣٤٥٦٧٨٩", id="non-ascii-digits"),
+    # The format of session files saved before IDs became random hex; those files
+    # are gone, and the format is no longer accepted.
+    pytest.param("20261215-143607", id="timestamp"),
 ])
 def test_load_rejects_malformed_id(tmp_path: Path, session_id: str) -> None:
-    """Anything that is not exactly a new-style or timestamp ID raises ValueError,
+    """Anything that is not exactly 10 lowercase hex characters raises ValueError,
     even when no such file exists. Each case is a near miss of a valid ID: a
     check that is too loose in one way lets exactly that case through."""
     store = SessionStore(session_dir=tmp_path)
