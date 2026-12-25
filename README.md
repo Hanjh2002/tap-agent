@@ -6,7 +6,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 
 The name follows the agent loop the project grew from: **T**hink (the model reasons about the task), **A**ct (it calls a tool), **P**erceive (the tool's result goes back to the model), and repeat until the task is done.
 
-**Python 3.12+ · Gemini · 425 tests (no API key required to run them)**
+**Python 3.12+ · Gemini · 469 tests (no API key required to run them)**
 
 ## Features
 

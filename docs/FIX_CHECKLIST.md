@@ -314,7 +314,7 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 
 Cùng PR: `cli.py` được chia thành các mục (`735d165`, không đổi hành vi); `HELP_TEXT`, README và docstring của `cli.py` viết lại theo hiện trạng.
 
-Test: 425 → **470** (3 xfail có chủ đích). `tests/test_plan.py` có 27 test cho `plan_steps_from_messages` và `PlanState`; `tests/test_cli.py` thêm mục 7 (ID sai), 8 (tên lệnh), 9 (plan và session mới).
+Test: 425 → 470 → **469** sau khi merge `main` (PR #11) (3 xfail có chủ đích). `tests/test_plan.py` có 27 test cho `plan_steps_from_messages` và `PlanState`; `tests/test_cli.py` thêm mục 7 (ID sai), 8 (tên lệnh), 9 (plan và session mới).
 
 **Học được (ngắn):**
 - Ghép theo vị trí phải kiểm biên cho **mọi** chỉ số: `j >= len` bị bỏ sót khi một call khác tên đứng trước ở cuối transcript (IndexError), vì call đó bị bỏ qua theo tên trước khi tới chỗ kiểm biên.
