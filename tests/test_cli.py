@@ -72,7 +72,6 @@ def test_build_wires_thinking_budget(monkeypatch, tmp_path):
     fake_settings = SimpleNamespace(
         gemini_api_key="fake-key",
         tap_model="gemini-2.5-flash",
-        tap_language="auto",
         tap_thinking="high",          # -> budget 24576
         tap_max_iterations=10,
     )
@@ -95,7 +94,6 @@ def test_build_wires_thinking_budget_off(monkeypatch, tmp_path):
     fake_settings = SimpleNamespace(
         gemini_api_key="fake-key",
         tap_model="gemini-2.5-flash",
-        tap_language="auto",
         tap_thinking="off",           # -> budget 0
         tap_max_iterations=10,
     )
@@ -216,7 +214,6 @@ def test_config_sources_follow_precedence(monkeypatch, tmp_path):
     monkeypatch.setenv("TAP_MODEL", "typed-model")
     monkeypatch.setenv("TAP_THINKING", "high")      # env var beats .env
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("TAP_LANGUAGE", raising=False)
     monkeypatch.delenv("TAP_MAX_ITERATIONS", raising=False)
 
     sources = cli._config_sources(env_file)
@@ -224,12 +221,13 @@ def test_config_sources_follow_precedence(monkeypatch, tmp_path):
     assert sources["GEMINI_API_KEY"] == ".env"
     assert sources["TAP_MODEL"] == "entered this session"
     assert sources["TAP_THINKING"] == "env var"
-    assert sources["TAP_LANGUAGE"] == "default"
+    assert sources["TAP_MAX_ITERATIONS"] == "default"
 
 
 def test_cmd_config_masks_api_key(monkeypatch, tmp_path, capsys):
     """/config shows only the last 4 characters of the API key, reports a
-    missing .env as "not found", and no longer lists the removed TAP_UI_LANGUAGE."""
+    missing .env as "not found", and no longer lists the removed settings
+    TAP_UI_LANGUAGE and TAP_LANGUAGE."""
     monkeypatch.chdir(tmp_path)  # no .env here
     monkeypatch.setenv("GEMINI_API_KEY", "super-secret-key-1234")
     settings = cli.Settings()
@@ -241,14 +239,14 @@ def test_cmd_config_masks_api_key(monkeypatch, tmp_path, capsys):
     assert "...1234" in out
     assert "not found" in out
     assert "TAP_UI_LANGUAGE" not in out
+    assert "TAP_LANGUAGE" not in out
 
 
 def test_load_settings_does_not_prompt_when_key_present(monkeypatch, tmp_path):
-    """With GEMINI_API_KEY set, load_settings asks nothing, not even the reply
-    language: input() is replaced by a function that fails the test if called."""
+    """With GEMINI_API_KEY set, load_settings asks nothing: input() is replaced
+    by a function that fails the test if called."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
-    monkeypatch.delenv("TAP_LANGUAGE", raising=False)
 
     def fail_input(*_args):
         raise AssertionError("load_settings must not prompt when the key is configured")
@@ -257,7 +255,37 @@ def test_load_settings_does_not_prompt_when_key_present(monkeypatch, tmp_path):
 
     settings = cli.load_settings()
 
-    assert settings.tap_language == "auto"
+    assert settings.gemini_api_key == "dummy-key"
+
+
+def test_load_settings_missing_key_asks_only_key_and_model(monkeypatch, tmp_path):
+    """With no key anywhere, load_settings asks for the key and the model, and
+    nothing else: there is no reply-language question any more. input() answers
+    the two expected prompts and fails the test on a third."""
+    monkeypatch.chdir(tmp_path)  # no .env here
+    # The prompts write the answers into os.environ. setenv first records the
+    # original state, so monkeypatch restores it after the test; delenv alone
+    # on a missing variable records nothing, and the answers would leak into
+    # later tests.
+    for var in ("GEMINI_API_KEY", "TAP_MODEL"):
+        monkeypatch.setenv(var, "placeholder")
+        monkeypatch.delenv(var)
+    monkeypatch.setattr(cli, "_ENTERED_THIS_SESSION", set())
+
+    answers = iter(["typed-key", "1"])  # the key, then "1" = default model
+
+    def scripted_input(prompt=""):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise AssertionError(f"unexpected prompt: {prompt!r}") from None
+
+    monkeypatch.setattr("builtins.input", scripted_input)
+
+    settings = cli.load_settings()
+
+    assert settings.gemini_api_key == "typed-key"
+    assert settings.tap_model == cli.DEFAULT_MODEL
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +469,6 @@ def test_build_harness_wraps_bash_with_given_ask(monkeypatch, tmp_path) -> None:
     fake_settings = SimpleNamespace(
         gemini_api_key="fake-key",
         tap_model="gemini-2.5-flash",
-        tap_language="auto",
         tap_thinking="high",
         tap_max_iterations=10,
     )
@@ -478,7 +505,6 @@ def test_build_harness_requires_ask(monkeypatch, tmp_path) -> None:
     fake_settings = SimpleNamespace(
         gemini_api_key="fake-key",
         tap_model="gemini-2.5-flash",
-        tap_language="auto",
         tap_thinking="high",
         tap_max_iterations=10,
     )

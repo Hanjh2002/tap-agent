@@ -14,7 +14,7 @@
 | 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ☑ |
 | 4 | `fix/read-edit-edges` (PR #9) + `fix/read-oversize-edges` (PR #10) | #3, #5, E, F · G, I, J, K, L | 4–6h + khoảng 4–5h | ☑ |
 | 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h (nên tính 10–14h, xem PR 5) | ☐ |
-| 6 | `fix/session-cli` | #6, #8 | 3–4h (thực tế khoảng 3 ngày) | ◐ code xong, chờ merge |
+| 6 | `fix/session-cli` | #6, #8 | 3–4h | ◐ code xong, chờ merge |
 | 7 | `chore/prompt-env-and-cleanup` | D, H | 2–3h | ☐ |
 | | | **Cộng** | **khoảng 28–40h**, cộng review thành **khoảng 35–50h** | |
 
@@ -399,6 +399,7 @@ Test: 425 → **470** (3 xfail có chủ đích). `tests/test_plan.py` có 27 te
 | 2026-12-19→20 | nhà | PR 4: nối `_count_occurrences` vào `apply_edits`, kiểm `empty_old` trước `no_operation`, helper raise với `sub` rỗng; `line_len` + hint OVERSIZE; dọn docstring/comment/khoảng trắng; Smart App Control chặn `pytest.exe` nên chạy `uv run python -m pytest` | `find("")` vẫn dừng, nên lý do raise là "không trả số vô nghĩa"; `Ellipsis` truthy; cắt chuỗi làm mất thông tin nên phải mang theo trong `Selection`; fixture phải làm các đáp án sai khác đáp án đúng |
 | 2026-12-21 | công ty | PR #9 đã merge (`ff86b45`). PR 4 phần 2 trên `fix/read-oversize-edges`: G (`_split_lines`), I (đếm ký tự chính xác ở biên); 7 test mới; viết lại docstring/comment của `read.py` và file test; rà lại `read`/`edit`, tìm ra J, K, L và M1–M4 | `\n` là dấu ngăn cách hay dấu kết thúc; `[""]` khác `[]`; `+1` là cận trên chứ không phải giá trị chính xác; bất biến vòng lặp; test đỏ phải đỏ đúng lý do; số dòng lệch sau khi sửa file |
 | 2026-12-21 | công ty | PR 4 phần 2 merge (PR #10, `8b80c09`) | — |
+| 2026-12-22 | công ty | Ngoài kế hoạch, nhánh `chore/remove-language-option` (worktree riêng, không đụng PR 6 đang dở): bỏ `TAP_LANGUAGE`, chỉ giữ chế độ trả lời theo ngôn ngữ người dùng; test viết trước và đỏ đúng lý do; thử tay tiếng Việt với Gemini thật. Bổ sung bằng chứng cho #10 và D | Worktree là thư mục làm việc thứ hai của cùng repo; thay đổi chưa commit đi theo khi chuyển nhánh; `extra="ignore"` giữ cho `.env` cũ vẫn chạy; `monkeypatch.delenv` trên biến chưa tồn tại không ghi nhận gì để khôi phục; cùng prompt nhưng model có thể chọn hành động khác, một mẫu không đủ để kết luận |
 | 2026-12-22 | công ty | PR 6: #8 ở `storage.py` (ID ngẫu nhiên, không dùng lại file, kiểm ID); chia `cli.py` thành các mục; 2 commit `9d71559`, `735d165` | Bài toán ngày sinh cho va chạm ID; `touch(exist_ok=False)` tạo-hoặc-báo-lỗi trong một bước; `fullmatch` thay cho `match`/`$` |
 | 2026-12-23→24 | công ty | PR 6: CLI báo lỗi ID; so tên lệnh nguyên từ; chọn hướng dựng lại plan khi `/resume` (`plan_steps_from_messages`, 27 test); tìm ra IndexError khi call khác tên đứng cuối transcript; `PlanState.clear`, `/clear` = `/new` | Ghép theo vị trí và kiểm biên cho mọi chỉ số; sửa tại chỗ khi object được dùng chung |
 | 2026-12-25 | công ty | PR 6: 6 test CLI (470 test), phát hiện thiếu `continue` sau `/clear`; `HELP_TEXT`, README, docstring `cli.py`; 3 commit `34a1e41`, `9945c0b`, `94085e7`. Ước lượng 3–4h, thực tế 3 ngày: thêm hướng dựng lại plan, lỗi mới tìm thấy giữa chừng, và refactor | Test tầng CLI kiểm việc nối, không chỉ hàm; giá trị đặt sẵn phải khác kỳ vọng; assert phủ định; `(x,)` mới là tuple; thay đổi chưa commit không thuộc nhánh nào |
