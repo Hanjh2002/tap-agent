@@ -22,3 +22,5 @@ uv.lock.local
 # not important
 .tap-sessions
 cnn.py
+LEARNING_NOTES.md
+UPGRADE_ANALYSIS.md
