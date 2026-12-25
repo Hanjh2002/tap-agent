@@ -5,6 +5,7 @@ description = "A mini coding agent for the terminal, inspired by `tau`."
 requires-python = ">=3.12"
 dependencies = [
     "google-genai>=1.0.0",
+    "httpx>=0.28",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
     "pytest>=9.1.1",

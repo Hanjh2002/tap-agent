@@ -18,6 +18,7 @@ import random
 import time
 import uuid
 
+import httpx
 from google import genai
 from google.genai import errors, types
 
@@ -36,6 +37,16 @@ if TYPE_CHECKING:
 #  - 429: rate limit
 #  - 500/502/503/504: server-side, usually clears up after a few seconds
 _RETRYABLE_CODES = frozenset({429, 500, 502, 503, 504})
+
+# httpx network errors (TransportError) are retried as transient, except these,
+# which fail the same way on every attempt:
+#  - LocalProtocolError: the client built an invalid request; resending it sends
+#    the same invalid request
+#  - UnsupportedProtocol: the URL has an unknown scheme, so no attempt can reach
+#    the server
+# Excluding these, instead of listing the retryable subclasses, keeps any
+# TransportError subclass that a future httpx version adds on the retry side.
+_NON_RETRYABLE_TRANSPORT_ERRORS = (httpx.LocalProtocolError, httpx.UnsupportedProtocol)
 
 
 class GeminiProviderError(RuntimeError):
@@ -102,13 +113,18 @@ class GeminiProvider:
                 )
                 return self._parse_response(response)
 
-            except (errors.APIError, TimeoutError) as exc:
-                # Retry rate limits / server errors (_RETRYABLE_CODES) and
-                # TimeoutError (flaky network).
+            except (errors.APIError, TimeoutError, httpx.TransportError) as exc:
+                # Retry what may clear up on its own: rate limits and server
+                # errors (_RETRYABLE_CODES), TimeoutError, and httpx network
+                # errors (dropped connection, timeout, proxy failure) other than
+                # _NON_RETRYABLE_TRANSPORT_ERRORS. The SDK lets httpx errors
+                # through unwrapped, and httpx timeouts are not TimeoutError.
                 is_transient = (
                     isinstance(exc, TimeoutError)
                     or (isinstance(exc, errors.APIError)
                         and exc.code in _RETRYABLE_CODES)
+                    or (isinstance(exc, httpx.TransportError)
+                        and not isinstance(exc, _NON_RETRYABLE_TRANSPORT_ERRORS))
                 )
                 if is_transient and attempt <= self._max_retries:
                     # Backoff: 1s, 2s, 4s, 8s, 16s + jitter to avoid synchronized retries.
@@ -116,8 +132,13 @@ class GeminiProvider:
                     time.sleep(delay)
                     continue
                 # The error is not retryable, or all retries have been exhausted.
-                # Normalize it and re-raise it for the Agent.
-                raise GeminiProviderError(f"Gemini request failed: {exc}") from exc
+                # Normalize it and re-raise it for the Agent. The message keeps
+                # the class name because str(exc) alone can mislead: a proxy that
+                # blocks the request gives just "403 Forbidden", which reads like
+                # a Gemini permission error.
+                raise GeminiProviderError(
+                    f"Gemini request failed: {type(exc).__name__}: {exc}"
+                ) from exc
 
         # Never reached (the loop always returns or raises), but here so the type
         # checker knows every path returns an AssistantMessage or raises.
