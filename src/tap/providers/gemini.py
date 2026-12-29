@@ -3,8 +3,13 @@
 Responsibilities:
 1. Convert a tap `Message` to Gemini `Content` when building a request.
 2. Convert a tap `BaseTool` to a Gemini `FunctionDeclaration` with a JSON schema.
-3. Parse a Gemini response into a tap `AssistantMessage`.
-4. Normalize errors.
+3. Parse a Gemini response into a tap `AssistantMessage`. A response that did
+   not finish normally (no candidates, blocked, cut off at MAX_TOKENS, ...)
+   becomes an AssistantMessage with stop_reason="error": the description goes
+   in `error`, while `text` and `thinking` keep only what the model produced.
+4. Space requests at least 60 / requests_per_minute seconds apart.
+5. Retry transient failures (rate limits, server errors, network errors) and
+   raise every other failure as GeminiProviderError.
 
 Reference SDK: google-genai (new SDK, not the old google-generativeai).
 Docs: https://ai.google.dev/gemini-api/docs/function-calling
@@ -231,22 +236,23 @@ class GeminiProvider:
     def _parse_response(self, response: Any) -> AssistantMessage:
         """Extract text, thoughts and function_calls from a Gemini response.
 
+        Any finish_reason other than STOP makes the result an error
+        (stop_reason="error"), with the description in `error`. `text` never
+        holds a message written by tap, because the Agent may show it as the
+        model's words.
+
+        Every part is read before finish_reason is checked, so an error result
+        still carries what the model produced before it stopped (for example
+        the text cut off by MAX_TOKENS).
+
         Defensive: the response may have no candidates if it was blocked.
         """
         candidates = getattr(response, "candidates", None) or []
         if not candidates:
             return AssistantMessage(
-                text="[Gemini returned no candidates; the response may have been blocked by a safety filter]",
+                text="",
                 stop_reason="error",
-            )
-
-        # If finish_reason is not STOP, it's an error.
-        finish_reason = getattr(candidates[0], "finish_reason", None)
-        if finish_reason is not None and finish_reason != "STOP":
-            description = self._describe_finish_reason(finish_reason)
-            return AssistantMessage(
-                text=description or f"Gemini finished with finish_reason={finish_reason}",
-                stop_reason="error",
+                error="[Gemini returned no candidates; the response may have been blocked by a safety filter]",
             )
 
         content = candidates[0].content
@@ -278,6 +284,20 @@ class GeminiProvider:
                     thought_signature=signature,
                 ))
 
+        # Checked after the loop, not inside it: a response with no parts (a
+        # blocked one may have none) would otherwise skip the check and look
+        # like an empty, successful reply.
+        finish_reason = getattr(candidates[0], "finish_reason", None)
+        if finish_reason is not None and finish_reason != "STOP":
+            description = self._describe_finish_reason(finish_reason)
+            return AssistantMessage(
+                text="".join(text_chunks),
+                thinking="".join(thought_chunks),
+                tool_calls=tuple(tool_calls),
+                stop_reason="error",
+                error=description or f"Gemini finished with finish_reason={finish_reason}",
+            )
+
         return AssistantMessage(
             text="".join(text_chunks),
             thinking="".join(thought_chunks),
@@ -307,6 +327,9 @@ class GeminiProvider:
             "SPII": "[Gemini blocked the response due to sensitive personal information.]",
             "BLOCKLIST": "[Gemini blocked the response due to a blocklist match.]",
             "MAX_TOKENS": "[Gemini ran out of tokens and stopped the response.]",
+            "MALFORMED_FUNCTION_CALL": "[Gemini returned a malformed function call.]",
+            "UNEXPECTED_TOOL_CALL": "[Gemini returned an unexpected tool call.]",
+            "TOO_MANY_TOOL_CALLS": "[Gemini exceeded the allowed number of tool calls.]",
         }
 
         if fr_name in known:

@@ -5,12 +5,15 @@ through AgentHarness (the natural path).
 
 Sections:
 - chat loop: text replies, tool calls, unknown tools, max_iterations, provider errors;
+- provider errors and the transcript: an error is reported but never added, and a
+  turn whose first model call fails leaves no trace in memory or in the file;
 - transcript management: reset, load_messages, the on_message callback;
 - cancel_pending_tool_calls: repairing the transcript after an interrupted turn.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import pytest
 from pydantic import BaseModel
 
@@ -38,10 +41,14 @@ from .test_transcript_oracle import A, T, U
 # ---------- Fakes ----------
 
 class FakeProvider:
-    """A fake provider that returns scripted responses in order."""
+    """A fake provider that returns scripted responses in order.
 
-    def __init__(self, scripted_responses: list[AssistantMessage]):
-        self._responses = list(scripted_responses)
+    Call n gets the n-th item of the script, whichever chat() turn makes it. An
+    Exception in the script is raised instead of returned, to fake a failed call.
+    """
+
+    def __init__(self, scripted_responses: list[AssistantMessage | Exception]):
+        self._responses: list[AssistantMessage | Exception] = list(scripted_responses)
         self.call_count = 0
         self.received_messages: list[list[Message]] = []
 
@@ -50,7 +57,11 @@ class FakeProvider:
         self.received_messages.append(list(messages))
         if not self._responses:
             raise RuntimeError("FakeProvider ran out of scripted responses")
-        return self._responses.pop(0)
+
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
 
 
 class _StubProvider:
@@ -83,6 +94,7 @@ def _make_agent() -> Agent:
 def _make_agent_harness(
     responses: list[AssistantMessage],
     tools: list[BaseTool] | None = None,
+    on_message: Callable[[Message], None] | None = None,
 ) -> tuple[Agent, AgentHarness, FakeProvider]:
     provider = FakeProvider(responses)
     tools = tools or []
@@ -92,6 +104,7 @@ def _make_agent_harness(
         tools=tools,
         system="test",
         max_iterations=10,
+        on_message=on_message
     )
     harness = AgentHarness(agent=agent, tool_executor=registry.execute)
     return agent, harness, provider
@@ -239,6 +252,134 @@ def test_agent_provider_exception_yields_error_event() -> None:
     assert len(error_events) == 1
     assert "network down" in error_events[0].message
     assert "Provider error" in error_events[0].message
+
+
+# ---------- Provider errors and the transcript ----------
+ERROR_DESC = "[fake provider error]"
+
+# The two ways a model call can fail: the provider raises, or it returns an
+# error message. Tests parametrized over FAILURES must hold for both.
+FAILURES = [
+    pytest.param(RuntimeError("provider down"), id="exception"),
+    pytest.param(AssistantMessage(stop_reason="error", error=ERROR_DESC), id="error_response"),
+]
+
+
+def test_agent_error_response_not_sent_to_provider_next_turn() -> None:
+    agent, harness, provider = _make_agent_harness(
+        responses=[
+            AssistantMessage(stop_reason="error", error=ERROR_DESC),
+            AssistantMessage(text="ok"),
+        ],
+    )
+
+    _run(harness, "q1")
+    _run(harness, "q2")
+
+    assert provider.call_count == 2
+    seen_in_turn_2 = provider.received_messages[1]
+    assert not any(
+        isinstance(m, AssistantMessage) and m.stop_reason == "error"
+        for m in seen_in_turn_2
+    )
+
+
+@pytest.mark.parametrize("failure", FAILURES)
+def test_agent_transcript_matches_on_message_log_after_provider_error(failure) -> None:
+    captured: list[Message] = []
+    agent, harness, provider = _make_agent_harness(
+        [failure, AssistantMessage(text="ok")],
+        on_message=captured.append,
+    )
+
+    _run(harness, "q1")
+    assert list(agent.messages) == captured
+
+    _run(harness, "q2")
+    assert list(agent.messages) == captured
+    assert provider.call_count == 2
+
+
+@pytest.mark.parametrize("failure", FAILURES)
+def test_agent_error_after_tool_call_keeps_tool_results(failure, assert_no_orphaned_tool_calls) -> None:
+    captured: list[Message] = []
+    tool_call = AssistantMessage(
+        tool_calls=(ToolCall(id="c1", name="echo", arguments={"text": "hi"}),),
+        stop_reason="tool_use",
+    )
+
+    agent, harness, provider = _make_agent_harness(
+        responses=[tool_call, failure],
+        tools=[EchoTool()],
+        on_message=captured.append,
+    )
+
+    _run(harness, "echo hi")
+
+    assert provider.call_count == 2
+    assert list(agent.messages) == captured
+    assert [type(m) for m in agent.messages] == [UserMessage, AssistantMessage, ToolResultMessage]
+    assert_no_orphaned_tool_calls(agent.messages)
+
+
+@pytest.mark.parametrize("failure", FAILURES)
+def test_agent_failed_first_call_adds_nothing_to_transcript(failure) -> None:
+    captured: list[Message] = []
+    agent, harness, provider = _make_agent_harness(
+        responses=[failure, AssistantMessage(text="ok")],
+        on_message=captured.append,
+    )
+
+    _run(harness, "q1")
+    assert list(agent.messages) == []
+    assert captured == []
+
+    _run(harness, "q2")
+    assert provider.received_messages[1] == [UserMessage(content="q2")]
+    assert list(agent.messages) == [UserMessage(content="q2"), AssistantMessage(text="ok")]
+
+
+def test_agent_error_response_reports_error_once_not_as_text() -> None:
+    agent, harness, provider = _make_agent_harness(
+        responses=[AssistantMessage(stop_reason="error", error=ERROR_DESC),]
+    )
+
+    events, _ = _run(harness, "q1")
+
+    assert [e.type for e in events] == ["loading", "agent_error"]
+    errors = [e for e in events if isinstance(e, AgentErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].message == ERROR_DESC
+
+
+def test_agent_error_response_with_partial_text_shows_text_then_error() -> None:
+    agent, harness, provider = _make_agent_harness(
+        responses=[AssistantMessage(text="partial answer", stop_reason="error", error=ERROR_DESC),]
+    )
+
+    events, final_text = _run(harness, "q1")
+
+    assert [e.type for e in events] == ["loading", "assistant_text", "agent_error"]
+    assert final_text == "partial answer"
+    errors = [e for e in events if isinstance(e, AgentErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].message == ERROR_DESC
+    assert list(agent.messages) == []
+
+
+def test_agent_error_response_tool_calls_are_not_executed() -> None:
+    agent, harness, provider = _make_agent_harness(
+        responses=[AssistantMessage(stop_reason="error",
+                                    error=ERROR_DESC,
+                                    tool_calls=(ToolCall(id="c1", name="echo", arguments={"text": "x"}),),
+        )],
+        tools=[EchoTool()],
+    )
+
+    events, _ = _run(harness, "q1")
+
+    assert not any(isinstance(e, ToolCallStartEvent) for e in events)
+    assert provider.call_count == 1
 
 
 # ---------- Transcript management: reset, load_messages, on_message ----------

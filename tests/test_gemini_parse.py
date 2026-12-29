@@ -123,7 +123,8 @@ def test_parse_extracts_signature_from_function_call_part():
 #
 # In this case, the parser must treat the response as an abnormal termination
 # and return an AssistantMessage with stop_reason="error" instead of
-# "end_turn".
+# "end_turn". The description goes in .error; .text keeps only what the model
+# said (nothing here: the fixture has a thought part only).
 #
 # This test does NOT make a real API call. It creates a fake response with a
 # thought-only part and finish_reason="MAX_TOKENS", then passes it directly to
@@ -146,7 +147,8 @@ def test_gemini_finish_reason_is_not_end_turn():
     provider = GeminiProvider(api_key="fake-key", model="gemini-2.5-flash")
     result = provider._parse_response(fake_response)
     assert result.stop_reason == "error"
-    assert result.text == "[Gemini ran out of tokens and stopped the response.]"
+    assert result.error == "[Gemini ran out of tokens and stopped the response.]"
+    assert result.text == ""
 
 
 def test_gemini_finish_reason_is_government_policy():
@@ -161,7 +163,8 @@ def test_gemini_finish_reason_is_government_policy():
     provider = GeminiProvider(api_key="fake-key", model="gemini-2.5-flash")
     result = provider._parse_response(fake_response)
     assert result.stop_reason == "error"
-    assert result.text == "[Gemini blocked the response due to safety policy.]"
+    assert result.error == "[Gemini blocked the response due to safety policy.]"
+    assert result.text == ""
 
 
 # ============================================================================
@@ -171,7 +174,7 @@ def test_gemini_finish_reason_is_government_policy():
 # recognize yet. When that happens, we must not guess at a human-friendly label
 # or silently misclassify the result.
 #
-# The parser should still mark the response as an error, but the text should fall
+# The parser should still mark the response as an error, but .error should fall
 # back to the raw finish_reason value instead of inventing a description.
 # ============================================================================
 
@@ -188,8 +191,8 @@ def test_gemini_unknown_finish_reason_falls_back_to_raw_value():
     result = provider._parse_response(fake_response)
 
     assert result.stop_reason == "error"
-    assert result.text == "Gemini finished with finish_reason=NEW_REASON"
-
+    assert result.error == "Gemini finished with finish_reason=NEW_REASON"
+    assert result.text == ""
 
 # ============================================================================
 # TEST: tool call ids are unique across the transcript and make the round trip.
@@ -298,3 +301,56 @@ def test_tool_call_id_is_sent_in_function_call_and_response():
 
     assert contents[1].parts[0].function_call.id == "x-12"
     assert contents[2].parts[0].function_response.id == "x-12"
+
+
+# ============================================================================
+# TEST: error descriptions live in .error, never in .text.
+#
+# Invariant: .text holds only what the model said, because the Agent may show
+# it as the model's words. A description written by tap (no candidates, a
+# known finish_reason, or the raw fallback) goes in .error. What the model
+# produced before it stopped (text cut off by MAX_TOKENS) stays in .text.
+# ============================================================================
+
+def test_gemini_max_tokens_keeps_partial_text():
+    text_part = SimpleNamespace(
+        text="This is the first part",
+        thought=False,
+        function_call=None,
+        thought_signature=None,
+    )
+
+    provider = GeminiProvider(api_key="fake-key", model="gemini-2.5-flash")
+    result = provider._parse_response(_wrap([text_part], finish_reason="MAX_TOKENS"))
+
+    assert result.stop_reason == "error"
+    assert result.text == "This is the first part"
+    assert result.error == "[Gemini ran out of tokens and stopped the response.]"
+
+
+def test_gemini_no_candidates_sets_error_not_text():
+    provider = GeminiProvider(api_key="fake-key", model="gemini-2.5-flash")
+    result = provider._parse_response(SimpleNamespace(candidates=[]))
+
+    assert result.stop_reason == "error"
+    assert result.text == ""
+    assert "no candidates" in result.error
+
+
+@pytest.mark.parametrize("reason", [
+    "MALFORMED_FUNCTION_CALL",
+    "UNEXPECTED_TOOL_CALL",
+    "TOO_MANY_TOOL_CALLS",
+])
+def test_gemini_describes_tool_call_finish_reason(reason):
+    thinking_part = SimpleNamespace(
+        text="...thinking...",
+        thought=True,
+        function_call=None,
+        thought_signature=None,
+    )
+    provider = GeminiProvider(api_key="fake-key", model="gemini-2.5-flash")
+    result = provider._parse_response(_wrap([thinking_part], finish_reason=reason))
+
+    assert result.error != f"Gemini finished with finish_reason={reason}"
+    assert result.error.startswith("[Gemini")
