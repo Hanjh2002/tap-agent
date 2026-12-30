@@ -19,10 +19,11 @@ class Settings(BaseSettings):
     """Application settings loaded from .env or environment variables.
 
     Field name → env var (case-insensitive):
-      gemini_api_key      → GEMINI_API_KEY
-      tap_model           → TAP_MODEL
-      tap_max_iterations  → TAP_MAX_ITERATIONS
-      tap_thinking        → TAP_THINKING
+      gemini_api_key            → GEMINI_API_KEY
+      tap_model                 → TAP_MODEL
+      tap_max_iterations        → TAP_MAX_ITERATIONS
+      tap_thinking              → TAP_THINKING
+      tap_requests_per_minute   → TAP_REQUESTS_PER_MINUTE
     """
 
     model_config = SettingsConfigDict(
@@ -38,6 +39,11 @@ class Settings(BaseSettings):
     tap_model: str = Field(default="gemini-2.5-flash")
     tap_max_iterations: int = Field(default=10, ge=1, le=50)
     tap_thinking: Literal["off", "low", "medium", "high", "dynamic"] = "dynamic"
+    # Upper bound on model calls per minute: the provider waits at least
+    # 60 / value seconds between calls. 0 means no limit (no wait; a 429 from
+    # the API is then handled by retry). Negative values have no meaning and
+    # are rejected.
+    tap_requests_per_minute: float = Field(default=10, ge=0)
 
 
 THINKING_BUDGETS: dict[str, int] = {

@@ -5,7 +5,8 @@ faked, and session files live in pytest's `tmp_path`.
 
 Sections:
 1. build_agent_and_harness: the thinking level from settings becomes the
-   provider's thinking budget.
+   provider's thinking budget, and the requests-per-minute limit becomes the
+   minimum gap between model calls (0 = no gap).
 2. _render_repl_event: thoughts are printed dim, one line per line of text;
    answers are not dimmed.
 3. run_one_shot: only the final answer goes to stdout (so it can be piped);
@@ -59,7 +60,7 @@ from .test_plan import step_plan
 
 
 # ---------------------------------------------------------------------------
-# 1. build_agent_and_harness passes the thinking budget to the provider
+# 1. build_agent_and_harness passes thinking budget and request rate to the provider
 # ---------------------------------------------------------------------------
 
 def test_build_wires_thinking_budget(monkeypatch, tmp_path):
@@ -74,6 +75,7 @@ def test_build_wires_thinking_budget(monkeypatch, tmp_path):
         tap_model="gemini-2.5-flash",
         tap_thinking="high",          # -> budget 24576
         tap_max_iterations=10,
+        tap_requests_per_minute=10,
     )
     monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
 
@@ -96,6 +98,7 @@ def test_build_wires_thinking_budget_off(monkeypatch, tmp_path):
         tap_model="gemini-2.5-flash",
         tap_thinking="off",           # -> budget 0
         tap_max_iterations=10,
+        tap_requests_per_minute=10,
     )
     monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
     session = SimpleNamespace(append=lambda _msg: None)
@@ -107,6 +110,53 @@ def test_build_wires_thinking_budget_off(monkeypatch, tmp_path):
     )
 
     assert agent._provider._thinking_budget == 0
+
+
+def test_build_wires_requests_per_minute(monkeypatch, tmp_path):
+    """TAP_REQUESTS_PER_MINUTE=30 gives the provider a minimum gap of 60/30 = 2s.
+
+    30 differs from the provider's own default of 10, so the test fails if the
+    CLI does not pass the setting on.
+    """
+    fake_settings = SimpleNamespace(
+        gemini_api_key="fake-key",
+        tap_model="gemini-2.5-flash",
+        tap_thinking="high",
+        tap_max_iterations=10,
+        tap_requests_per_minute=30,
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
+
+    session = SimpleNamespace(append=lambda _msg: None)
+    agent, harness, plan_state = cli.build_agent_and_harness(
+        session=session,
+        project_root=tmp_path,
+        ask=deny_non_interactive
+    )
+
+    assert agent._provider._min_interval == 2.0
+
+
+def test_build_wires_requests_per_minute_zero_disables_throttle(monkeypatch, tmp_path):
+    """TAP_REQUESTS_PER_MINUTE=0 means no limit: the minimum gap is 0, so model
+    calls are not spaced out (60/0 is never computed)."""
+    fake_settings = SimpleNamespace(
+        gemini_api_key="fake-key",
+        tap_model="gemini-2.5-flash",
+        tap_thinking="high",
+        tap_max_iterations=10,
+        tap_requests_per_minute=0,
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
+
+    session = SimpleNamespace(append=lambda _msg: None)
+    agent, harness, plan_state = cli.build_agent_and_harness(
+        session=session,
+        project_root=tmp_path,
+        ask=deny_non_interactive
+    )
+
+    assert agent._provider._min_interval == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +521,7 @@ def test_build_harness_wraps_bash_with_given_ask(monkeypatch, tmp_path) -> None:
         tap_model="gemini-2.5-flash",
         tap_thinking="high",
         tap_max_iterations=10,
+        tap_requests_per_minute=10,
     )
     monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
 
@@ -507,6 +558,7 @@ def test_build_harness_requires_ask(monkeypatch, tmp_path) -> None:
         tap_model="gemini-2.5-flash",
         tap_thinking="high",
         tap_max_iterations=10,
+        tap_requests_per_minute=10,
     )
     monkeypatch.setattr(cli, "load_settings", lambda: fake_settings)
 

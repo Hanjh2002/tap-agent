@@ -1,13 +1,19 @@
-"""Agent — orchestrates the loop between the Provider and tool execution.
+"""Agent: runs the loop between the Provider and tool execution.
 
-v2 changes:
-- Agent NO LONGER holds a ToolRegistry. It only knows list[BaseTool], which it
-  passes to the Provider (to build function declarations). Tool execution is
-  handed off to AgentHarness via the generator .send() protocol.
-- chat() yields a ToolCallStartEvent, then receives a ToolResult via .send().
-  This is control-flow inversion: the Agent requests, someone else executes.
-- Adds an `on_message` callback to hook session persistence (whenever a new
-  message appears, the session is written to JSONL). No-op if None.
+The Agent asks the Provider for the next model message and keeps the
+transcript, but never executes a tool itself. It only knows list[BaseTool],
+which it passes to the Provider to build function declarations. chat() is a
+generator: it yields a ToolCallStartEvent and receives the ToolResult back via
+.send(), so whoever drives the generator (AgentHarness) decides how the tool
+runs. The Agent requests, someone else executes.
+
+Transcript rules:
+- The transcript holds only what the model said and what the tools returned.
+  A provider error (an exception, or an AssistantMessage with
+  stop_reason="error") is reported as an AgentErrorEvent and never added.
+- Every message added to the transcript is also passed to the `on_message`
+  callback, which the CLI uses to append it to the session file (JSONL), so
+  the transcript in memory and the session file stay the same. No-op if None.
 
 The Agent only knows about:
 - BaseProvider (interface)
@@ -102,14 +108,16 @@ class Agent:
         Only the LAST assistant message with tool_calls is checked: in a normal
         turn every earlier block is complete before the next model call, so only
         the last one can be cut off. Results are paired with calls BY POSITION,
-        not by id, because ids are not guaranteed unique: session files written
-        before the provider fix reuse "call_<i>_<name>", and an id check would
-        treat a reused id as answered (bug #1).
+        not by id: ids come from the provider and nothing guarantees they are unique
+        across a transcript, so an id check could treat a new call as answered
+        because an earlier call with the same id was.
 
         If that block is incomplete but other messages follow it, nothing is done:
-        appending at the end would put the results in the wrong place. Only a
-        session file resumed by an older tap (before /resume repaired it, bug #7)
-        and then continued can contain this.
+        appending at the end would put the results in the wrong place. tap itself
+        never leaves such a gap (the Harness repairs an interrupted turn, and /resume
+        repairs a file left by a killed process), so this only guards against a
+        session file edited by hand or written by other code.
+
 
         Idempotent: if nothing is missing, nothing is added, so it is safe to call
         this on every exit path of a turn.
@@ -156,15 +164,16 @@ class Agent:
         """Take user input, run the loop, and yield events step by step.
 
         Protocol with the Harness:
-        - Yield LoadingEvent / AssistantTextEvent / AgentFinishEvent /
-          AgentErrorEvent / ToolCallEndEvent: the Harness just forwards them,
-          gen.send(None).
+        - Yield LoadingEvent / ThoughtEvent / AssistantTextEvent /
+          AgentFinishEvent / AgentErrorEvent / ToolCallEndEvent: the Harness
+          just forwards them, gen.send(None).
         - Yield ToolCallStartEvent: the Harness MUST execute the tool and
           gen.send(ToolResult(...)). If it sends None → the Agent yields
           AgentErrorEvent and stops.
 
         Typical event sequence:
             LoadingEvent
+            -> ThoughtEvent (if the assistant has a reasoning summary)
             -> AssistantTextEvent (if the assistant has text)
             -> ToolCallStartEvent (waits for the Harness to send a ToolResult)
             -> ToolCallEndEvent
@@ -178,10 +187,22 @@ class Agent:
         - Provider raises an exception -> AgentErrorEvent
         - stop_reason == "error" -> AgentErrorEvent
         - Harness fails to send a ToolResult back -> AgentErrorEvent
+
+        Transcript:
+        - The user message is added only when the first model call of the turn
+          succeeds, just before the reply. If that call fails, the turn leaves
+          nothing in the transcript or the session file, so the next turn does
+          not start after an unanswered user message (two user messages in a
+          row). The cost: if tap is killed while waiting for that first reply,
+          the question is not saved either.
+        - An error response is shown (its thinking and partial text, then an
+          AgentErrorEvent) but not added. Messages from earlier calls of the
+          same turn, such as tool results, are kept: those tools really ran.
         """
         user_msg = UserMessage(content=user_input)
-        self._messages.append(user_msg)
-        self._on_message(user_msg)
+        # Sent with each request but not in the transcript yet; set to None
+        # once the first successful model call has added it.
+        pending = user_msg
 
         for _ in range(self._max_iter):
             yield LoadingEvent()
@@ -189,7 +210,7 @@ class Agent:
             try:
                 assistant = self._provider.generate(
                     system=self._system,
-                    messages=self._messages,
+                    messages=self._messages + ([pending] if pending is not None else []),
                     tools=self._tools,
                 )
             except Exception as e:
@@ -197,6 +218,28 @@ class Agent:
                     message=f"Provider error: {type(e).__name__}: {e}"
                 )
                 return
+
+            # Show what the model produced, then stop without adding anything:
+            # an error response was cut off or blocked, and its error text is
+            # written by tap, not said by the model.
+            if assistant.stop_reason == "error":
+                if assistant.thinking:
+                    yield ThoughtEvent(text=assistant.thinking)
+
+                if assistant.text:
+                    yield AssistantTextEvent(text=assistant.text)
+
+                yield AgentErrorEvent(
+                    message=assistant.error or "Provider returned error"
+                )
+                return
+
+            # The user message goes in before the reply, in memory and in the
+            # session file alike.
+            if pending is not None:
+                self._messages.append(pending)
+                self._on_message(pending)
+                pending = None
 
             self._messages.append(assistant)
             self._on_message(assistant)
@@ -207,12 +250,6 @@ class Agent:
 
             if assistant.text:
                 yield AssistantTextEvent(text=assistant.text)
-
-            if assistant.stop_reason == "error":
-                yield AgentErrorEvent(
-                    message=assistant.text or "Provider returned error"
-                )
-                return
 
             if not assistant.tool_calls:
                 yield AgentFinishEvent()

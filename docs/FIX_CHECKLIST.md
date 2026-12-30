@@ -13,9 +13,9 @@
 | 2 | `fix/bash-process-tree` | #2 (làm ở máy nhà) | 6–10h | ☐ |
 | 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ☑ |
 | 4 | `fix/read-edit-edges` (PR #9) + `fix/read-oversize-edges` (PR #10) | #3, #5, E, F · G, I, J, K, L | 4–6h + khoảng 4–5h | ☑ |
-| 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h (nên tính 10–14h, xem PR 5) | ☐ |
-| 6 | `fix/session-cli` | #6, #8 | 3–4h | ◐ code xong, chờ merge |
-| 7 | `chore/prompt-env-and-cleanup` | D, H | 2–3h | ☐ |
+| 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h (nên tính 10–14h, xem PR 5) | ◐ #9, #10, #11 xong; chưa push |
+| 6 | `fix/session-cli` (PR #12) | #6, #8 | 3–4h | ☑ |
+| 7 | `chore/prompt-env-and-cleanup` | D, H, N | 2–3h | ☐ |
 | | | **Cộng** | **khoảng 28–40h**, cộng review thành **khoảng 35–50h** | |
 
 Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
@@ -31,7 +31,7 @@ Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
 | # | Câu hỏi | Mặc định nếu chưa quyết | Cần chốt trước |
 |---|---|---|---|
 | Q1 | ~~Lớp xin phép người dùng (human-in-the-loop) làm ngay đợt này, hay để sang giai đoạn nâng cấp?~~ **Đã chốt 2026-12-10:** làm luôn trong PR 3, theo kiểu allowlist (xem PR 3, phần B) | — | PR 3 |
-| Q2 | Throttle mặc định: giữ 10 RPM (an toàn với gói free) hay 0 (nhanh, dựa vào retry khi gặp 429)? | Giữ 10 và cho phép cấu hình | PR 5 |
+| Q2 | ~~Throttle mặc định: giữ 10 RPM (an toàn với gói free) hay 0 (nhanh, dựa vào retry khi gặp 429)?~~ **Đã chốt 2026-12-29:** giữ 10, cấu hình qua `TAP_REQUESTS_PER_MINUTE`; `0` = không giới hạn (xem PR 5, #10) | — | PR 5 |
 | Q3 | ~~`/clear` sẽ tạo session mới như `/new`, hay chỉ ghi một dấu mốc vào file cũ?~~ **Đã chốt (PR 6):** cách A, `/clear` là `/new` (file mới, giữ file cũ, xoá plan) | — | PR 6 |
 | Q4 | `.tap-sessions` giữ trong repo hay chuyển ra `~/.tap/sessions/`? | Giữ nguyên, xem lại khi nâng cấp | sau đợt này |
 
@@ -269,7 +269,11 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
   3. Thêm mô tả cho các finish reason mới.
   4. `MAX_TOKENS`: giữ phần text đã sinh để hiển thị, nhưng vẫn báo lỗi.
 - **Lưu ý:** việc này đổi hành vi đang có test (`test_agent_provider_exception_yields_error_event`, các test trong `test_gemini_parse.py`), nên test cũ phải sửa theo, và sửa có chủ đích.
-- [ ] Test cho từng điểm → sửa
+- [x] Test cho từng điểm → sửa (`e7bccb9`). Đã chọn:
+  - **A** (gợi ý 2): chỉ thêm `UserMessage` khi lần gọi model **đầu tiên** của lượt thành công. Cái giá: tap bị kill trong lúc chờ câu trả lời đầu thì câu hỏi cũng không được lưu.
+  - **X** (gợi ý 4): trường mới `AssistantMessage.error` chứa mô tả lỗi; `text` và `thinking` chỉ chứa lời model, nên `MAX_TOKENS` giữ được phần text đã sinh.
+- **Bỏ qua có chủ đích** (chủ repo quyết định 2026-12-30, không phải quên): `test_gemini_error_finish_reason_without_parts_is_error` (0 part) và `test_gemini_max_tokens_keeps_text_after_thought_part` (2 part: thought rồi text). Hai test này sẽ khoá lỗi lùi lề (kiểm `finish_reason` nằm **trong** vòng `for part`); lỗi đó chỉ xuất hiện và được sửa trong nhánh này, `main` không có.
+- [ ] (Tuỳ chọn) type hint `_make_agent_harness(responses=...)` trong `tests/test_agent.py` thiếu `| Exception`.
 - **Ghi chú đã học được:**
   - Retry là chuyện nội bộ của Provider: `generate` chỉ **đọc** `messages`, Agent chỉ **ghi** (append `Assistant`) **sau khi** `generate` trả về. Retry hết lượt → `GeminiProviderError` → Agent bắt ở `except Exception`, `return` trước dòng append → transcript bị bỏ lại `[…, User]`; người dùng gõ tiếp và lại lỗi → `[User, User]`. Đó là gốc của bằng chứng thứ hai ở trên.
 
@@ -278,8 +282,13 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 - **Hậu quả:** mỗi lần gọi model cách nhau ít nhất 6s, nên một lượt 10 vòng mất khoảng 54s chỉ để chờ.
 - **Khái niệm:** rate limiting phía client khác với retry khi server trả 429; mỗi cách có được và mất gì.
 - **Gợi ý:** thêm `TAP_REQUESTS_PER_MINUTE` vào `Settings`, cập nhật `.env.example`, README và `/config` (mặc định theo Q2).
-- [ ] Thêm setting, nối vào provider, kèm test (đã có `test_build_wires_thinking_budget` làm mẫu)
+- [x] Thêm setting, nối vào provider, kèm test (đã có `test_build_wires_thinking_budget` làm mẫu). Theo Q2: `tap_requests_per_minute: float`, mặc định 10, `ge=0`. 5 test viết trước: 3 ở `tests/test_config.py` (mặc định, từ chối số âm, nhận số thập phân), 2 ở `tests/test_cli.py` (30 → khoảng cách 2s; 0 → không chờ). Cột tên trong `/config` nới từ 20 lên 23 ký tự cho vừa `TAP_REQUESTS_PER_MINUTE`.
 - **Ghi chú đã học được:**
+  - Tham số `requests_per_minute` của `GeminiProvider` có từ commit đầu (`0e51a22`, `git blame`). Lỗi không nằm ở phép tính mà ở **đường nối** `.env → Settings → cli.py → provider` bị đứt hai đoạn, nên mặc định 10 luôn được dùng.
+  - Setting là **cận trên**, không phải số lần gọi: số lần gọi do việc cần làm quyết định (model xin tool thì gọi tiếp, `end_turn` thì dừng). Khoảng cách tính từ lúc **bắt đầu** lần gọi trước, nên phần chờ thật là `max(0, 60/r − L)` với L là thời gian model trả lời; khi tắt, tốc độ tối đa khoảng `60/(L + T)` với T là thời gian chạy tool.
+  - `0 = không giới hạn` là **quy ước** (giá trị đặc biệt), không phải phép tính: nghĩa đen "gọi ≤ 0 lần" vô dụng, và `60/0` là chia cho 0 nên code tách riêng ca này. Quy ước không tự giải thích được, nên phải ghi rõ trong `.env.example` và README. Vì 0 có nghĩa riêng nên ràng buộc là `ge=0`, không phải `gt=0`.
+  - Test đỏ chưa đủ, phải đỏ **vì đúng biến đang thử**. Ba phản ví dụ gặp khi viết: `NameError` do thiếu import `ValidationError`; fake đặt nhầm `tap_max_iterations=0` vẫn đỏ `6.0 == 0.0` nhưng sau khi sửa code sẽ đỏ mãi vì `AttributeError`; `pytest.raises(ValidationError)` cũng thoả khi thiếu API key, nên phải kiểm `errors()[0]["loc"] == ("tap_requests_per_minute",)` (`loc` là tuple).
+  - Giá trị thử phải khác mặc định: chọn r = 30 chứ không phải 10, vì 10 trùng mặc định của provider nên test xanh cả khi CLI không truyền gì. Test giá trị mặc định phải cô lập (`chdir(tmp_path)` + `delenv`), nếu không `.env` thật trên máy có thể chen vào.
   - Số liệu thật (session `20261120-085303`): 4 lần gọi model mất 37s, trong đó ≥24s là throttle; người dùng sốt ruột bấm Ctrl+C ở lần gọi thứ 5.
   - 2026-11-19 gặp 429 liên tục: 429 nằm trong `_RETRYABLE_CODES` nên retry 5 lần (≈31s backoff) rồi mới báo lỗi — vô ích nếu là quota theo ngày. Quota tính **theo project**, không theo key (key mới trong project cũ vẫn bị). Chưa đọc được nguyên văn thông báo 429 nên chưa xác định là quota phút hay ngày.
 
@@ -288,11 +297,18 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 - **Đã kiểm:** `httpx.ReadTimeout` **không** phải lớp con của `TimeoutError`. Chuỗi kế thừa là `ConnectError → NetworkError → TransportError → RequestError → HTTPError`.
 - **Khái niệm:** cây kế thừa exception; bắt lớp cha thì bắt được cả nhóm con. Bắt rộng quá cũng nguy hiểm.
 - **Gợi ý:** bắt thêm `httpx.TransportError`; khai báo `httpx` trong `pyproject.toml` vì code import trực tiếp.
-- [ ] Test: monkeypatch để client ném `httpx.ConnectError` hai lần rồi thành công; dùng lại cách giả `sleep` trong `test_provider_retry.py`
+- [x] Test: monkeypatch để client ném `httpx.ConnectError` hai lần rồi thành công; dùng lại cách giả `sleep` trong `test_provider_retry.py` (`c7ec2b7`). Thêm so với gợi ý: `LocalProtocolError` và `UnsupportedProtocol` không retry vì lần nào cũng hỏng y như nhau; lỗi cuối nêu tên class (`Gemini request failed: ConnectError: ...`), vì proxy chặn request chỉ trả "403 Forbidden", dễ nhầm với lỗi quyền của Gemini.
 - **Ghi chú đã học được:**
   - Retry lọc **hai tầng**: `except (APIError, TimeoutError)` lọc theo **class**, `exc.code in _RETRYABLE_CODES` lọc theo **giá trị**. "Là `ServerError`" không suy ra "được retry" (phản ví dụ 501); "được retry" không suy ra "lỗi server" (429 là `ClientError`).
   - Vòng retry với `max_retries = m`: `range(1, m + 2)` có m + 1 vòng, m lần ngủ (lỗi **hàng rào**: n lần gọi → n − 1 khoảng chờ; `range(a, b)` có b − a phần tử). m = 5: 6 vòng, ngủ 2^5 − 1 = 31s.
   - Mỗi vòng thoát qua 4 cửa: `return` (102), `continue` (116), `raise` (119), exception không bị bắt. Chỉ `continue` sang vòng sau, và vòng cuối (`attempt = m + 1`) bị khoá cửa này → dòng 123 không chạy tới. **Giả thiết ngầm:** vòng `for` chạy ít nhất một lần. Phản ví dụ: m ≤ −1 → `range` rỗng → không gọi API lần nào mà vẫn báo "Max retries exceeded". Hiện không xảy ra vì `cli.py` không truyền `max_retries`; nếu sau này cho cấu hình thì cần lính gác như `ge=1` của `tap_max_iterations` (`config.py`).
+
+Cùng PR: README viết lại theo hiện trạng (retry và giới hạn tốc độ, lỗi provider không vào transcript, bảng cấu hình, mục "Request rate"); CHANGELOG có mục cho #9, #10, #11.
+
+Test: 469 → **494** (#11, #9) → **499** (#10) (3 xfail có chủ đích).
+
+**Còn lại:**
+- [ ] Push, mở PR
 
 ---
 
@@ -327,7 +343,7 @@ Test: 425 → 470 → **469** sau khi merge `main` (PR #11) (3 xfail có chủ �
 
 **Còn lại:**
 - [ ] Thử tay: `/showabc`, `/resumex`, `/show`, `/show <id>`, `/clear` rồi `/resume <id cũ>`, `/plan` sau `/resume`
-- [ ] Merge `main` (PR #11 bỏ `TAP_LANGUAGE`), cập nhật số test trong README, push, mở PR
+- [x] Merge `main` (PR #11 bỏ `TAP_LANGUAGE`), cập nhật số test trong README, push, mở PR. Đã merge: PR #12, merge commit `6bb479b` (2026-12-25)
 
 ---
 
@@ -337,13 +353,23 @@ Test: 425 → 470 → **469** sau khi merge `main` (PR #11) (3 xfail có chủ �
 - **Vấn đề:** model không biết OS, shell hay ngày hiện tại. Tool tên là `bash` nhưng trên Windows lại chạy `cmd.exe`.
 - **Gợi ý:** thêm một khối `<environment>` gồm OS (`platform.system()`), shell thực tế, thư mục làm việc và ngày. Lưu ý `test_prompt.py` có thể đang so khớp chuỗi.
 - **Bằng chứng thật:** session `20261120-085303`, model gọi `ls -la` → lỗi trên `cmd.exe` → tốn thêm 1 vòng gọi model mới chuyển sang `dir`. Session `20261119-135737`, model đoán `read("readme")` → không tìm thấy (không biết trong thư mục có file gì).
+- **Bằng chứng thêm (2026-12-30, khi thử tay PR 5):** chỉ gõ `hi`, model tự gọi `ls -la` (lỗi trên `cmd.exe`) rồi `dir`, tức 3 lần gọi model cho một lời chào (với throttle 10 RPM là chờ ít nhất 12s). Cả hai lệnh nằm trong allowlist nên chạy không hỏi, đúng thiết kế của lớp xin phép.
+- **Liên quan, cùng sửa ở prompt:** model dùng tool cho cả lời chào. Theo thinking, nó tự chọn "xem project cho có bối cảnh"; `IDENTITY` trong `prompt.py` không bảo làm vậy nhưng cũng không cấm. Gợi ý: thêm nguyên tắc kiểu *"Only use tools when the task needs real data; answer greetings and small talk directly."* Thư mục làm việc trong khối `<environment>` cũng cho model bối cảnh mà không cần tự `dir`. Một lần chào chưa đủ kết luận: thử vài lần trước và sau khi sửa.
 - [ ] Test → sửa
+
+### N — `load_settings` báo nhầm "thiếu key" khi một setting khác sai giá trị
+- **Bất biến bị vi phạm:** *chỉ hỏi API key khi lỗi thật sự là thiếu key.*
+- **Nơi xảy ra:** `load_settings` trong [`cli.py`](../src/tap/cli.py) bắt **mọi** `ValidationError` và coi là thiếu key: in "GEMINI_API_KEY was not found", hỏi key, hỏi model.
+- **Bằng chứng (2026-12-30, đã chạy thử):** `.env` có key, đặt `TAP_REQUESTS_PER_MINUTE=-1`, chạy `uv run tap` → báo không tìm thấy key và hỏi key. Theo code (chưa chạy tới bước này): nhập key xong `Settings()` vẫn lỗi → in "Configuration still failed after entering the key" kèm lỗi pydantic, thoát với mã 1. Lỗi có từ trước PR 5: `TAP_MAX_ITERATIONS=0` hay `TAP_THINKING=abc` cũng bị y như vậy; `TAP_REQUESTS_PER_MINUTE` chỉ thêm một cách nữa để gặp.
+- **Khái niệm:** một `ValidationError` mang **danh sách** lỗi, mỗi lỗi có `loc` (field nào) và `type` (vi phạm gì), như đã dùng trong test của #10.
+- **Gợi ý:** chỉ hỏi key khi mọi lỗi trong `e.errors()` đều là `type == "missing"` ở `loc == ("gemini_api_key",)`; còn lại in lỗi rõ ràng (tên biến, giá trị, ràng buộc) và thoát, không hỏi gì.
+- [ ] Test `test_load_settings_invalid_setting_reports_error_without_prompt` (key có, `TAP_REQUESTS_PER_MINUTE=-1`, `input` bị thay bằng hàm ném lỗi nếu được gọi) → sửa. Giữ xanh `test_load_settings_missing_key_asks_only_key_and_model`.
 
 ### H — Việc vặt
 - [ ] Dọn khoảng trắng cuối dòng còn sót từ PR 4 (`tools/read.py`, `tests/test_read_tool.py`)
 - [ ] Thử tay `read`/`edit` với Gemini thật (còn từ PR 4): đọc file có một dòng rất dài (model có đọc tiếp bằng `offset=` không); edit `"aa"` trong `"aaa"` (model có thêm ngữ cảnh sau lỗi ambiguous không)
 - [ ] Chuyển `pytest` từ `dependencies` sang nhóm `dev` trong `pyproject.toml`
-- [ ] Khai báo `python-dotenv` và `httpx`, vì code import trực tiếp
+- [ ] Khai báo `python-dotenv`, vì code import trực tiếp (`httpx` đã khai báo ở PR 5, #11)
 - [ ] Dọn chuỗi tiếng Việt còn sót: `tools/plan.py:62`, `tools/_paths.py:47`, và comment trong một số file test
 - [x] README: sửa số test (158 → số thực tế, nay là 425, làm ở PR 4 phần 2); argparse: bỏ chữ "(v4)" (đã kiểm: `src/` không còn chuỗi này)
 - [ ] CHANGELOG: thêm mục `[0.4.1]` liệt kê các bản sửa
@@ -403,3 +429,6 @@ Test: 425 → 470 → **469** sau khi merge `main` (PR #11) (3 xfail có chủ �
 | 2026-12-22 | công ty | PR 6: #8 ở `storage.py` (ID ngẫu nhiên, không dùng lại file, kiểm ID); chia `cli.py` thành các mục; 2 commit `9d71559`, `735d165` | Bài toán ngày sinh cho va chạm ID; `touch(exist_ok=False)` tạo-hoặc-báo-lỗi trong một bước; `fullmatch` thay cho `match`/`$` |
 | 2026-12-23→24 | công ty | PR 6: CLI báo lỗi ID; so tên lệnh nguyên từ; chọn hướng dựng lại plan khi `/resume` (`plan_steps_from_messages`, 27 test); tìm ra IndexError khi call khác tên đứng cuối transcript; `PlanState.clear`, `/clear` = `/new` | Ghép theo vị trí và kiểm biên cho mọi chỉ số; sửa tại chỗ khi object được dùng chung |
 | 2026-12-25 | công ty | PR 6: 6 test CLI (470 test), phát hiện thiếu `continue` sau `/clear`; `HELP_TEXT`, README, docstring `cli.py`; 3 commit `34a1e41`, `9945c0b`, `94085e7`. Ước lượng 3–4h, thực tế 3 ngày: thêm hướng dựng lại plan, lỗi mới tìm thấy giữa chừng, và refactor | Test tầng CLI kiểm việc nối, không chỉ hàm; giá trị đặt sẵn phải khác kỳ vọng; assert phủ định; `(x,)` mới là tuple; thay đổi chưa commit không thuộc nhánh nào |
+| 2026-12-25 | ? | PR 6 merge (PR #12, `6bb479b`). PR 5: #11, retry `httpx.TransportError` trừ `LocalProtocolError`/`UnsupportedProtocol`, lỗi cuối nêu tên class, khai báo `httpx`; commit `c7ec2b7` | Xem ghi chú ở #11 |
+| →2026-12-29 | ? | PR 5: #9, chọn A (chỉ thêm `UserMessage` khi lần gọi đầu thành công) + X (trường `AssistantMessage.error`); commit `e7bccb9` (2026-12-29) | Xem ghi chú ở #9 |
+| 2026-12-29 | công ty | PR 5: #10, chốt Q2 (giữ 10); `TAP_REQUESTS_PER_MINUTE` nối vào provider; 5 test viết trước; cột `/config`; README viết lại theo hiện trạng (số test, retry và giới hạn tốc độ, lỗi provider không vào transcript); CHANGELOG cho #9, #10, #11 | Setting là cận trên; 0 là quy ước, phải ghi trong tài liệu; test phải đỏ vì đúng biến (3 phản ví dụ, xem #10); `errors()[0]["loc"]` là tuple; `git blame` tìm nguồn gốc một dòng |

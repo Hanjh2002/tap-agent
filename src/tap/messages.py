@@ -65,6 +65,11 @@ class AssistantMessage(BaseModel):
     thinking: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     stop_reason: Literal["end_turn", "tool_use", "error"] = "end_turn"
+    # Why the model call failed, written by the provider (not said by the
+    # model); set only when stop_reason == "error". For DISPLAY ONLY: the Agent
+    # never adds an error response to the transcript, so this is never sent
+    # back to the model.
+    error: str = ""
 
 
 class ToolResultMessage(BaseModel):

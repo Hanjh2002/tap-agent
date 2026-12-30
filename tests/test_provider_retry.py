@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from google.genai import errors
 
@@ -27,8 +28,8 @@ class _FakeModels:
     """Mock self._client.models — generate_content raises errors several
     times and then succeeds."""
 
-    def __init__(self, 
-                 errors_to_raise: list[Exception], 
+    def __init__(self,
+                 errors_to_raise: list[Exception],
                  ok_text: str = "ok"):
         self._queue = list(errors_to_raise)
         self._ok_text = ok_text
@@ -58,10 +59,15 @@ def _make_provider(monkeypatch, fake_models: _FakeModels) -> GeminiProvider:
     return provider
 
 
+class _FutureTransportError(httpx.TransportError):
+    """Stands in for a TransportError subclass that a future httpx version might
+    add. Retry must cover it without the provider naming it."""
+
+
 def test_retries_on_503_then_succeeds(monkeypatch):
     # 503 twice, then OK.
     fake = _FakeModels(
-        errors_to_raise=[errors.APIError(503, {}), 
+        errors_to_raise=[errors.APIError(503, {}),
                          errors.APIError(503, {})],
         ok_text="done",
     )
@@ -97,5 +103,68 @@ def test_non_retryable_400_raises_immediately(monkeypatch):
     with pytest.raises(GeminiProviderError):
         provider.generate(system="s", messages=[], tools=[])
 
-   # Only one call is made before giving up.
+    # Only one call is made before giving up.
     assert fake.calls == 1
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.ConnectError, httpx.ReadTimeout,
+                                    httpx.ReadError, httpx.RemoteProtocolError,
+                                    httpx.ProxyError, _FutureTransportError])
+def test_retries_transient_transport_error_then_succeeds(exc_cls, monkeypatch) -> None:
+    # A network error that can clear up on its own, twice, then OK.
+    # ReadTimeout is not a TimeoutError subclass; ReadError and
+    # RemoteProtocolError are outside (TimeoutException, ConnectError).
+    fake = _FakeModels(
+        errors_to_raise=[exc_cls("boom"), exc_cls("boom")], ok_text="done",
+    )
+
+    provider = _make_provider(monkeypatch, fake)
+
+    result = provider.generate(system="s", messages=[], tools=[])
+
+    assert result.text == "done"
+    assert fake.calls == 3
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.LocalProtocolError, httpx.UnsupportedProtocol])
+def test_non_retryable_transport_error_raises_immediately(exc_cls, monkeypatch) -> None:
+    # These fail the same way on every attempt -> wrapped and raised at once.
+    # The queue is longer than max_retries + 1, so a wrong retry shows up as
+    # calls == 6 rather than as a later success.
+    fake = _FakeModels(errors_to_raise=[exc_cls("boom")] * 10)
+    provider = _make_provider(monkeypatch, fake)
+
+    with pytest.raises(GeminiProviderError):
+        provider.generate(system="s", messages=[], tools=[])
+
+    assert fake.calls == 1
+
+
+def test_transport_error_gives_up_after_max_retries(monkeypatch) -> None:
+    # A network error that never clears -> gives up after max_retries + 1 calls
+    # and keeps the original httpx error as __cause__ (the same object).
+    err = httpx.ConnectError("boom")
+    fake = _FakeModels(errors_to_raise=[err] * 10)
+    provider = _make_provider(monkeypatch, fake)
+
+    with pytest.raises(GeminiProviderError) as excinfo:
+        provider.generate(system="s", messages=[], tools=[])
+
+    assert fake.calls == 6
+    assert excinfo.value.__cause__ is err
+
+
+def test_provider_error_message_names_exception_class(monkeypatch) -> None:
+    # str(ProxyError) is only "403 Forbidden", which looks like a Gemini
+    # permission error; the class name in the message tells them apart.
+    err = httpx.ProxyError("403 Forbidden")
+    fake = _FakeModels(errors_to_raise=[err] * 10)
+    provider = _make_provider(monkeypatch, fake)
+
+    with pytest.raises(GeminiProviderError) as excinfo:
+        provider.generate(system="s", messages=[], tools=[])
+
+    msg = str(excinfo.value)
+
+    assert "ProxyError" in msg
+    assert "403 Forbidden" in msg
