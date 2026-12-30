@@ -6,7 +6,7 @@ tap is a coding agent rebuilt from scratch to understand how these systems actua
 
 The name follows the agent loop the project grew from: **T**hink (the model reasons about the task), **A**ct (it calls a tool), **P**erceive (the tool's result goes back to the model), and repeat until the task is done.
 
-**Python 3.12+ · Gemini · 469 tests (no API key required to run them)**
+**Python 3.12+ · Gemini · 499 tests (no API key required to run them)**
 
 ## Features
 
@@ -23,7 +23,8 @@ The name follows the agent loop the project grew from: **T**hink (the model reas
   - **block**: a regex blocklist of common destructive commands (`rm -r`, `sudo`, `format`, `git reset --hard`, …), matched in command position. Refused without asking.
   - **allow**: a short list of plain read-only commands (`ls`, `dir`, `pwd`, `git status`, `git diff`, `git log`, `git show`) with no shell operators (`& | ; < > $` and backtick), no hidden characters, and no `--output`. Runs without asking.
   - **ask**: everything else. In the REPL you see the full command and answer `y` or `N` (the default is no; Ctrl+C cancels the whole turn). In one-shot mode nobody may be there to answer, and stdin can be a pipe (`echo y | tap …`), so these commands are refused and reported on stderr. Either way the model is told which of the two happened (you declined, or no one could be asked), so it does not guess.
-- **Basic safety and network resilience** — `read`/`write`/`edit` are confined to the project directory (plus configured skill roots for `read` only); `bash` starts in the project directory but is not confined to it. On Windows, `bash` never runs a program from the project directory by its bare name, so a `git.bat` written there cannot stand in for the real `git`. This is a safety net against mistakes, not a sandbox: `write`/`edit` still create files without asking. Transient Gemini API failures are retried with backoff.
+- **Basic safety** — `read`/`write`/`edit` are confined to the project directory (plus configured skill roots for `read` only); `bash` starts in the project directory but is not confined to it. On Windows, `bash` never runs a program from the project directory by its bare name, so a `git.bat` written there cannot stand in for the real `git`. This is a safety net against mistakes, not a sandbox: `write`/`edit` still create files without asking.
+- **Network resilience and rate limiting** — failures that may clear up on their own are retried up to 5 times with exponential backoff (1, 2, 4, 8, 16 s, plus a little random jitter): rate limits (HTTP 429), server errors (500, 502, 503, 504), timeouts, and network errors such as a dropped connection or a proxy failure. Anything else (a bad request, an invalid API key, a malformed URL) is reported at once, naming the error class. Separately, model calls are spaced out on the client side so a long turn does not hit the API's per-minute limit in the first place; the rate is configurable (`TAP_REQUESTS_PER_MINUTE`, see [Configuration](#configuration)).
 
 ## Slash commands (REPL mode)
 
@@ -47,6 +48,7 @@ The name follows the agent loop the project grew from: **T**hink (the model reas
 - **Providers are a Protocol and tool arguments are validated with pydantic**, so a malformed response from the LLM produces a clean error instead of a crash.
 - **Path safety is centralized.** Every filesystem tool resolves paths through one helper that rejects anything outside the allowed roots — `write`/`edit` are locked to the project directory; `read` is additionally allowed inside configured skill roots, on the principle of least privilege. `bash` is the exception: it only *starts* in the project directory, since a shell command can reach any path.
 - **Interrupting a turn never corrupts the transcript.** If a run is cancelled mid-tool-call (Ctrl+C), or tap is killed and the session is resumed later, every tool call left without a result gets a synthetic "cancelled" result, so the next provider request stays valid.
+- **Provider errors never enter the transcript.** The transcript holds only what the model said and what the tools returned. When a response is blocked, cut off at the token limit, or ends in another error, tap shows whatever the model produced (its thinking and partial text) followed by the error, but stores none of it: the error text is written by tap, and sending it back on the next turn would present it as the model's own words. If the first model call of a turn fails, the user's message is not stored either, so the next turn never starts after an unanswered message (two user messages in a row). Tool results from earlier in the same turn are kept, since those tools really ran.
 
 ## Quick start
 
@@ -68,8 +70,19 @@ All settings are read from `.env` (or real environment variables) via `Settings`
 | `TAP_MODEL` | `gemini-2.5-flash` | Gemini model to use |
 | `TAP_MAX_ITERATIONS` | `10` | Max tool-call loop iterations per turn (1–50) |
 | `TAP_THINKING` | `dynamic` | Gemini thinking level: `off` \| `low` \| `medium` \| `high` \| `dynamic` |
+| `TAP_REQUESTS_PER_MINUTE` | `10` | Max model calls per minute; tap waits at least `60 / value` seconds between calls. `0` = no limit. Decimals are allowed (`0.5` = one call every 2 minutes); negative values are rejected |
 
 `.env` is read from the directory you run `tap` in, so each repo keeps its own config (and its own API key). If `GEMINI_API_KEY` is missing, the CLI prompts for the key and the model for that run instead of failing outright. Type `/config` in the REPL to see each setting's effective value and where it comes from (env var, `.env`, entered this session, or default).
+
+### Request rate
+
+`TAP_REQUESTS_PER_MINUTE` is an upper bound, not a target: tap makes only the calls a task needs, and the setting only stops them from coming too close together. The gap is measured from the start of one call to the start of the next, so the wait is shorter when the model is slow to answer, and there is none when a reply takes longer than the gap.
+
+- **`10` (default)** is a cautious value meant for a free-tier key, which has a low per-minute limit. The cost is waiting up to 6 s between calls even when the API has room to spare.
+- **Higher, or `0`**, suits a key with a higher limit. With `0` there is no wait at all, and if the API does return a rate-limit error (429), tap backs off and retries (see [Features](#features)).
+- **Lower** if your key's limit is below 10 calls per minute. Check the current limits for your project in Google AI Studio; they change over time.
+
+Retrying does not help when the 429 comes from a daily quota rather than a per-minute one: tap still retries, and reports the error after the backoff (about 31 s).
 
 ---
 
