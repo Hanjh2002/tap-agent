@@ -13,9 +13,9 @@
 | 2 | `fix/bash-process-tree` | #2 (làm ở máy nhà) | 6–10h | ☐ |
 | 3 | `fix/bash-blocklist` | #4 + lớp xin phép (Q1) | 5–8h | ☑ |
 | 4 | `fix/read-edit-edges` (PR #9) + `fix/read-oversize-edges` (PR #10) | #3, #5, E, F · G, I, J, K, L | 4–6h + khoảng 4–5h | ☑ |
-| 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h (nên tính 10–14h, xem PR 5) | ◐ #9, #10, #11 xong; còn nợ test #9, chưa push |
+| 5 | `fix/provider-robustness` | #9, #10, #11 | 6–8h (nên tính 10–14h, xem PR 5) | ◐ #9, #10, #11 xong; chưa push |
 | 6 | `fix/session-cli` (PR #12) | #6, #8 | 3–4h | ☑ |
-| 7 | `chore/prompt-env-and-cleanup` | D, H | 2–3h | ☐ |
+| 7 | `chore/prompt-env-and-cleanup` | D, H, N | 2–3h | ☐ |
 | | | **Cộng** | **khoảng 28–40h**, cộng review thành **khoảng 35–50h** | |
 
 Ký hiệu trạng thái: ☐ chưa làm · ◐ đang làm · ☑ đã merge
@@ -272,7 +272,7 @@ Exception chưa bắt trong tool không làm agent sập: `ToolRegistry.execute`
 - [x] Test cho từng điểm → sửa (`e7bccb9`). Đã chọn:
   - **A** (gợi ý 2): chỉ thêm `UserMessage` khi lần gọi model **đầu tiên** của lượt thành công. Cái giá: tap bị kill trong lúc chờ câu trả lời đầu thì câu hỏi cũng không được lưu.
   - **X** (gợi ý 4): trường mới `AssistantMessage.error` chứa mô tả lỗi; `text` và `thinking` chỉ chứa lời model, nên `MAX_TOKENS` giữ được phần text đã sinh.
-- [ ] Nợ test: `test_gemini_error_finish_reason_without_parts_is_error` (0 part) và `test_gemini_max_tokens_keeps_text_after_thought_part` (2 part: thought rồi text). Cả hai khoá lỗi lùi lề (kiểm `finish_reason` nằm **trong** vòng `for part`) đã xuất hiện và được sửa trong nhánh này; `main` không có lỗi đó.
+- **Bỏ qua có chủ đích** (chủ repo quyết định 2026-12-30, không phải quên): `test_gemini_error_finish_reason_without_parts_is_error` (0 part) và `test_gemini_max_tokens_keeps_text_after_thought_part` (2 part: thought rồi text). Hai test này sẽ khoá lỗi lùi lề (kiểm `finish_reason` nằm **trong** vòng `for part`); lỗi đó chỉ xuất hiện và được sửa trong nhánh này, `main` không có.
 - [ ] (Tuỳ chọn) type hint `_make_agent_harness(responses=...)` trong `tests/test_agent.py` thiếu `| Exception`.
 - **Ghi chú đã học được:**
   - Retry là chuyện nội bộ của Provider: `generate` chỉ **đọc** `messages`, Agent chỉ **ghi** (append `Assistant`) **sau khi** `generate` trả về. Retry hết lượt → `GeminiProviderError` → Agent bắt ở `except Exception`, `return` trước dòng append → transcript bị bỏ lại `[…, User]`; người dùng gõ tiếp và lại lỗi → `[User, User]`. Đó là gốc của bằng chứng thứ hai ở trên.
@@ -308,7 +308,6 @@ Cùng PR: README viết lại theo hiện trạng (retry và giới hạn tốc 
 Test: 469 → **494** (#11, #9) → **499** (#10) (3 xfail có chủ đích).
 
 **Còn lại:**
-- [ ] Hai test nợ của #9 (xem #9)
 - [ ] Push, mở PR
 
 ---
@@ -354,13 +353,23 @@ Test: 425 → 470 → **469** sau khi merge `main` (PR #11) (3 xfail có chủ �
 - **Vấn đề:** model không biết OS, shell hay ngày hiện tại. Tool tên là `bash` nhưng trên Windows lại chạy `cmd.exe`.
 - **Gợi ý:** thêm một khối `<environment>` gồm OS (`platform.system()`), shell thực tế, thư mục làm việc và ngày. Lưu ý `test_prompt.py` có thể đang so khớp chuỗi.
 - **Bằng chứng thật:** session `20261120-085303`, model gọi `ls -la` → lỗi trên `cmd.exe` → tốn thêm 1 vòng gọi model mới chuyển sang `dir`. Session `20261119-135737`, model đoán `read("readme")` → không tìm thấy (không biết trong thư mục có file gì).
+- **Bằng chứng thêm (2026-12-30, khi thử tay PR 5):** chỉ gõ `hi`, model tự gọi `ls -la` (lỗi trên `cmd.exe`) rồi `dir`, tức 3 lần gọi model cho một lời chào (với throttle 10 RPM là chờ ít nhất 12s). Cả hai lệnh nằm trong allowlist nên chạy không hỏi, đúng thiết kế của lớp xin phép.
+- **Liên quan, cùng sửa ở prompt:** model dùng tool cho cả lời chào. Theo thinking, nó tự chọn "xem project cho có bối cảnh"; `IDENTITY` trong `prompt.py` không bảo làm vậy nhưng cũng không cấm. Gợi ý: thêm nguyên tắc kiểu *"Only use tools when the task needs real data; answer greetings and small talk directly."* Thư mục làm việc trong khối `<environment>` cũng cho model bối cảnh mà không cần tự `dir`. Một lần chào chưa đủ kết luận: thử vài lần trước và sau khi sửa.
 - [ ] Test → sửa
+
+### N — `load_settings` báo nhầm "thiếu key" khi một setting khác sai giá trị
+- **Bất biến bị vi phạm:** *chỉ hỏi API key khi lỗi thật sự là thiếu key.*
+- **Nơi xảy ra:** `load_settings` trong [`cli.py`](../src/tap/cli.py) bắt **mọi** `ValidationError` và coi là thiếu key: in "GEMINI_API_KEY was not found", hỏi key, hỏi model.
+- **Bằng chứng (2026-12-30, đã chạy thử):** `.env` có key, đặt `TAP_REQUESTS_PER_MINUTE=-1`, chạy `uv run tap` → báo không tìm thấy key và hỏi key. Theo code (chưa chạy tới bước này): nhập key xong `Settings()` vẫn lỗi → in "Configuration still failed after entering the key" kèm lỗi pydantic, thoát với mã 1. Lỗi có từ trước PR 5: `TAP_MAX_ITERATIONS=0` hay `TAP_THINKING=abc` cũng bị y như vậy; `TAP_REQUESTS_PER_MINUTE` chỉ thêm một cách nữa để gặp.
+- **Khái niệm:** một `ValidationError` mang **danh sách** lỗi, mỗi lỗi có `loc` (field nào) và `type` (vi phạm gì), như đã dùng trong test của #10.
+- **Gợi ý:** chỉ hỏi key khi mọi lỗi trong `e.errors()` đều là `type == "missing"` ở `loc == ("gemini_api_key",)`; còn lại in lỗi rõ ràng (tên biến, giá trị, ràng buộc) và thoát, không hỏi gì.
+- [ ] Test `test_load_settings_invalid_setting_reports_error_without_prompt` (key có, `TAP_REQUESTS_PER_MINUTE=-1`, `input` bị thay bằng hàm ném lỗi nếu được gọi) → sửa. Giữ xanh `test_load_settings_missing_key_asks_only_key_and_model`.
 
 ### H — Việc vặt
 - [ ] Dọn khoảng trắng cuối dòng còn sót từ PR 4 (`tools/read.py`, `tests/test_read_tool.py`)
 - [ ] Thử tay `read`/`edit` với Gemini thật (còn từ PR 4): đọc file có một dòng rất dài (model có đọc tiếp bằng `offset=` không); edit `"aa"` trong `"aaa"` (model có thêm ngữ cảnh sau lỗi ambiguous không)
 - [ ] Chuyển `pytest` từ `dependencies` sang nhóm `dev` trong `pyproject.toml`
-- [ ] Khai báo `python-dotenv` và `httpx`, vì code import trực tiếp
+- [ ] Khai báo `python-dotenv`, vì code import trực tiếp (`httpx` đã khai báo ở PR 5, #11)
 - [ ] Dọn chuỗi tiếng Việt còn sót: `tools/plan.py:62`, `tools/_paths.py:47`, và comment trong một số file test
 - [x] README: sửa số test (158 → số thực tế, nay là 425, làm ở PR 4 phần 2); argparse: bỏ chữ "(v4)" (đã kiểm: `src/` không còn chuỗi này)
 - [ ] CHANGELOG: thêm mục `[0.4.1]` liệt kê các bản sửa
