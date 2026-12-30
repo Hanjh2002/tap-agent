@@ -212,6 +212,7 @@ def build_agent_and_harness(
         api_key=settings.gemini_api_key,
         model=settings.tap_model,
         thinking_budget=thinking_budget_from_level(settings.tap_thinking),
+        requests_per_minute=settings.tap_requests_per_minute,
     )
     roots = skill_roots(project_root)
     skills = load_skills(roots)
@@ -387,7 +388,9 @@ def _cmd_config(settings: Settings) -> None:
         value = getattr(settings, field)
         if field == "gemini_api_key":
             value = f"...{value[-4:]}"  # never print the full key
-        print(f"  {var:<20} {value!s:<24} ({sources[var]})")
+        # 23 = length of the longest name, TAP_REQUESTS_PER_MINUTE; widen it
+        # when a longer setting is added, or the columns stop lining up.
+        print(f"  {var:<23} {value!s:<24} ({sources[var]})")
 
 
 def _cmd_sessions(store: SessionStore) -> None:
